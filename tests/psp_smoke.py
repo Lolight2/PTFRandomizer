@@ -25,14 +25,14 @@ library = {f"{drive}:/PSP/THEME/{i}.ptf": b"\0PTF\0\1\0\0" + bytes([i])*5010
 files = {**library, live: b"old", ini: (elf.parent / "PTFRandomizer.ini").read_bytes()}
 
 
-def boot(number, fail=False, compat=""):
+def boot(number, fail=False, compat="", model=2, loader=base, expected=None):
     cpu = uc.Uc(uc.UC_ARCH_MIPS, uc.UC_MODE_MIPS32 | uc.UC_MODE_LITTLE_ENDIAN)
     cpu.mem_map(0, 0x40000)
     for i in range(count):
         kind, start, vaddr, _, size = struct.unpack_from("<5I", raw, phoff + i*stride)
         if kind == 1:
             cpu.mem_write(vaddr, raw[start:start+size])
-    arg = (base + "PTFRandomizer.prx").encode() + b"\0"
+    arg = (loader + "PTFRandomizer.prx").encode() + b"\0"
     cpu.mem_write(0x10000, arg)
     fds = {}
     dirs = {}
@@ -41,10 +41,12 @@ def boot(number, fail=False, compat=""):
         return bytes(cpu.mem_read(p, 256)).split(b"\0", 1)[0].decode()
 
     def stat(p, path):
-        cpu.mem_write(p, struct.pack("<IIQ", 0, 16 if path == live.rsplit("/", 1)[0] else 0,
+        cpu.mem_write(p, struct.pack("<IIQ", 0, 16 if path == live.rsplit("/", 1)[0] or path.endswith("/PTFRandomizer") else 0,
                                      len(files.get(path, b""))) + bytes(72))
 
     def call(name, a, b, c):
+        if name == "sceKernelGetModel":
+            return model
         if name == "sceKernelGetSystemTimeLow":
             return 500 + number
         if name == "sceKernelInitApitype":
@@ -75,6 +77,8 @@ def boot(number, fail=False, compat=""):
             return 0
         if name == "sceIoOpen":
             key = text(a)
+            if expected and b & 2 and not key.startswith("flash1:"):
+                assert key in (expected+"last_theme.txt", expected+"PTFRandomizer.log"), key
             if b & 0x200:
                 if key == live:
                     assert compat in ("rename", "both")
@@ -177,8 +181,40 @@ for mode in ("exclusive", "rooted", "rename", "both"):
     previous = files[state]
     boot(19, compat=mode)
     log = files[base + "PTFRandomizer.log"]
-    assert b"1.8-c1" in log and b"80010086" in log and b"theme installed" in log, log
+    assert b"1.8-rc2" in log and b"80010086" in log and b"theme installed" in log, log
     assert (b"checked copy" in log) == (mode in ("rename", "both"))
     assert files[state] != previous and files[live] == library[files[state].splitlines()[0].decode()]
     assert not any("/ptr18." in key for key in files)
     print("PSP ELF game return passed with", mode)
+
+# Run the actual linked MIPS code with each loader and INI layout.
+internal = "ef0:" + base[4:]
+for loader in (base, internal):
+    for mask in range(4):
+        target = internal if mask & 1 else base if mask & 2 else internal
+        other = base if target == internal else internal
+        files = {**library, live:b"old", internal.rstrip("/"):b""}
+        for bit, root in ((1,internal),(2,base)):
+            if mask & bit:
+                files[root+"PTFRandomizer.ini"] = (b"Log=1\n" if root == target
+                                                   else b"ChangeOnBoot=0\n")
+        old = next(iter(library))
+        files[other+"last_theme.txt"] = old.encode()+b"\n"
+        before = files.copy()
+        boot(20, model=4, loader=loader, expected=target)
+        new = files[target+"last_theme.txt"].splitlines()[0].decode()
+        assert new != old and files[live] == library[new]
+        assert all(files[k] == v for k,v in before.items() if k != live)
+        assert (target+"PTFRandomizer.log" in files) == bool(mask)
+        if mask == 3:
+            files[internal+"PTFRandomizer.ini"] = b"ChangeOnGameReturn=0\n"
+            files[ini] = b"ChangeOnGameReturn=1\n"
+            snapshot = files.copy()
+            boot(21, model=4, loader=loader, expected=target)
+            assert files == snapshot
+for loader in (base, "ms0:/custom/"):
+    files = {**library, live:b"old", loader+"PTFRandomizer.ini":b"Log=1\n",
+             internal+"PTFRandomizer.ini":b"ChangeOnBoot=0\n"}
+    boot(22, model=2, loader=loader, expected=loader)
+    assert loader+"last_theme.txt" in files and loader+"PTFRandomizer.log" in files
+print("PSP ELF passed Go shared storage, legacy fallback, Off and local/custom installs")

@@ -18,6 +18,7 @@
 #include <psputils.h>
 #include <pspthreadman.h>
 #include <pspinit.h>
+#include <pspsysmem_kernel.h>
 #endif
 
 #include <stdarg.h>
@@ -254,7 +255,8 @@ static int mini_vsnprintf(char *out, size_t out_size, const char *fmt, va_list a
 #define strrchr   mini_strrchr
 #define vsnprintf mini_vsnprintf
 
-static char g_base_dir[MAX_PATH_LEN] = "ms0:/seplugins/PTFRandomizer";
+#define PTF_DIR "/seplugins/PTFRandomizer"
+static char g_base_dir[MAX_PATH_LEN] = "ms0:" PTF_DIR;
 static char g_config_path[MAX_PATH_LEN];
 static char g_log_path[MAX_PATH_LEN];
 static char g_state_path[MAX_PATH_LEN];
@@ -364,6 +366,7 @@ static int ends_with_ptf(const char *name)
 
 static void derive_base_dir(SceSize args, void *argp)
 {
+    memcpy(g_base_dir, "ms0:" PTF_DIR, sizeof("ms0:" PTF_DIR));
     /*
      * ARK/PRO normally pass the plugin path as the module-start argument.
      * Only inspect the supplied bytes. A loader may omit the final NUL.
@@ -371,7 +374,9 @@ static void derive_base_dir(SceSize args, void *argp)
      */
     if (argp && args >= 5) {
         const char *src = (const char *)argp;
-        if (!strncmp(src, "ms0:/", 5) || !strncmp(src, "ef0:/", 5)) {
+        if (((ascii_tolower(src[0]) == 'm' && ascii_tolower(src[1]) == 's') ||
+             (ascii_tolower(src[0]) == 'e' && ascii_tolower(src[1]) == 'f')) &&
+            !strncmp(src + 2, "0:/", 3)) {
             size_t n = bounded_strlen(src, args < MAX_PATH_LEN ? args : MAX_PATH_LEN);
             if (n > 0 && n < MAX_PATH_LEN) {
                 char tmp[MAX_PATH_LEN];
@@ -386,6 +391,51 @@ static void derive_base_dir(SceSize args, void *argp)
             }
         }
     }
+}
+
+/* PRO may rewrite ms0 literals in an internal PRX. Set the prefix at
+ * runtime and retain the loader's relative installation directory. */
+static void set_volume(char *path, int internal)
+{
+    path[0] = internal ? 'e' : 'm';
+    path[1] = internal ? 'f' : 's';
+}
+
+static int data_file(const char *path)
+{
+    SceIoStat st;
+    int rc = sceIoGetstat(path, &st);
+    if ((u32)rc == 0x80010002u) return 0;
+    if (rc < 0 && path[0] == 'm') {
+        char card[] = "xx0:/";
+        set_volume(card, 0);
+        if (!directory_exists(card)) return 0; /* Go without a card */
+    }
+    return rc < 0 || (st.st_attr & FIO_SO_IFDIR) ? -1 : 1;
+}
+
+static int select_data_dir(void)
+{
+    int go = sceKernelGetModel() == 4;
+    if (join_path(g_config_path, MAX_PATH_LEN, g_base_dir, "PTFRandomizer.ini"))
+        return -1;
+    if (go) {
+        set_volume(g_config_path, 1);
+        int ef = data_file(g_config_path);
+        if (ef < 0) return -1;
+        if (!ef) {
+            set_volume(g_config_path, 0);
+            int ms = data_file(g_config_path);
+            if (ms < 0) return -1;
+            if (!ms) {
+                set_volume(g_base_dir, 1);
+                set_volume(g_config_path, directory_exists(g_base_dir));
+            }
+        }
+        set_volume(g_base_dir, g_config_path[0] == 'e');
+    }
+    return join_path(g_log_path, MAX_PATH_LEN, g_base_dir, "PTFRandomizer.log") ||
+           join_path(g_state_path, MAX_PATH_LEN, g_base_dir, "last_theme.txt") ? -1 : 0;
 }
 
 static void strip_spaces(char *dst, const char *src, size_t dst_size)
@@ -492,22 +542,38 @@ static int read_hex(const char *p, u32 *out)
     return 0;
 }
 
-static void read_history(History *h)
+static int read_history(History *h)
 {
     memset(h, 0, sizeof(*h));
     int old = pspSdkSetK1(0);
-    SceUID fd = sceIoOpen(g_state_path, PSP_O_RDONLY, 0777);
+    /* Read a sole legacy cursor in place. All saves use the selected root.
+     * A failed probe must not look like permission to start a new cycle. */
+    const char *path = g_state_path;
+    char alternate[MAX_PATH_LEN];
+    int go = sceKernelGetModel() == 4;
+    if (go) {
+        int have = data_file(path);
+        if (!have) {
+            memcpy(alternate, path, strlen(path) + 1);
+            set_volume(alternate, path[0] != 'e');
+            have = data_file(alternate);
+            path = alternate;
+        }
+        if (have <= 0) { pspSdkSetK1(old); return have; }
+    }
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
     char *buf = (char *)g_io_buffer;
     int n = fd < 0 ? -1 : sceIoRead(fd, buf, MAX_PATH_LEN + 32);
     if (fd >= 0 && sceIoClose(fd) < 0) n = -1;
     pspSdkSetK1(old);
-    if (n <= 0) return;
+    if (n < 0 && go) return -1;
+    if (n <= 0) return 0;
     buf[n] = 0;
     char *next = strchr(buf, '\n');
     if (next) *next++ = 0;
     size_t len = strlen(buf);
     if (len && buf[len - 1] == '\r') buf[--len] = 0;
-    if (len >= sizeof(h->last) || !ends_with_ptf(buf)) return;
+    if (len >= sizeof(h->last) || !ends_with_ptf(buf)) return 0;
     memcpy(h->last, buf, len + 1);
     /* 1.7 and classic random mode save just the first line. */
     u32 check;
@@ -516,6 +582,7 @@ static void read_history(History *h)
         read_hex(next + 4, &h->seed) == 0 && read_hex(next + 13, &check) == 0 &&
         check == path_hash(h->last, h->seed))
         h->resume = 1;
+    return 0;
 }
 
 static int write_all(SceUID fd, const void *buf, int n)
@@ -636,6 +703,8 @@ static int scan_theme_dir(const char *dir, ThemePick *p, const History *h)
 
 static int pick_theme(ThemePick *p, const History *h, int check_headers)
 {
+    char card_themes[] = "xx0:/PSP/THEME";
+    set_volume(card_themes, 0);
     int resume = g_shuffle && h->resume;
     for (;;) {
         memset(p, 0, sizeof(*p));
@@ -645,7 +714,7 @@ static int pick_theme(ThemePick *p, const History *h, int check_headers)
             p->seed = resume ? h->seed : sceKernelUtilsMt19937UInt(&g_rng);
             p->cursor = path_hash(h->last, p->seed & ~REVERSE);
         }
-        if ((g_scan_ms0 && scan_theme_dir("ms0:/PSP/THEME", p, h) < 0) ||
+        if ((g_scan_ms0 && scan_theme_dir(card_themes, p, h) < 0) ||
             (g_scan_ef0 && scan_theme_dir("ef0:/PSP/THEME", p, h) < 0) ||
             !p->count) return -1;
 
@@ -963,7 +1032,7 @@ static int apply_random_theme(const char *reason)
 
     History h;
     ThemePick p;
-    read_history(&h);
+    if (read_history(&h) < 0) return -1;
     for (int retry = 0; retry < 2; ++retry) {
         if (pick_theme(&p, &h, retry) < 0) {
             log_line("scan failed or no eligible themes");
@@ -1004,10 +1073,10 @@ int module_start(SceSize args, void *argp)
      * with this plugin's normal PTF installation path.
      */
     derive_base_dir(args, argp);
-    if (join_path(g_config_path, MAX_PATH_LEN, g_base_dir, "PTFRandomizer.ini") ||
-        join_path(g_log_path, MAX_PATH_LEN, g_base_dir, "PTFRandomizer.log") ||
-        join_path(g_state_path, MAX_PATH_LEN, g_base_dir, "last_theme.txt"))
-        return 0;
+    int saved_k1 = pspSdkSetK1(0);
+    int selected = select_data_dir();
+    pspSdkSetK1(saved_k1);
+    if (selected < 0) return 0;
 
     sceKernelUtilsMt19937Init(&g_rng, sceKernelGetSystemTimeLow());
 
@@ -1022,7 +1091,7 @@ int module_start(SceSize args, void *argp)
         ? g_change_on_game_return
         : g_change_on_boot;
 
-    log_line("PTFRandomizer 1.8-c1 starting, shuffle=%d", g_shuffle);
+    log_line("PTFRandomizer 1.8-rc2 starting, shuffle=%d", g_shuffle);
     log_line("base: %s", g_base_dir);
     log_line("startup: apitype=%08X game_return=%d change=%d",
              apitype, is_game_return, should_change);

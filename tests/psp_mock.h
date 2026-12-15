@@ -21,6 +21,8 @@ enum Error { OK, READ, EARLY_EOF, WRITE, FULL, CLOSE, PROMOTE, SECOND, ROLLBACK,
 static enum Error fault;
 static int reject_excl, reject_move, fail_copy, fail_save, fail_restore, bad_backup;
 #define NO_SUPPORT ((int)0x80010086u)
+static int model;
+static int sceKernelGetModel(void) { return model; }
 static int api, reverse_scan, k1 = 1, clock_seed = 51;
 static int pspSdkSetK1(int v) { int prev = k1; k1 = v; return prev; }
 static int sceKernelInitApitype(void) { return api; }
