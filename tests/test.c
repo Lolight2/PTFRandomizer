@@ -202,6 +202,16 @@ int main(int argc,char **argv)
     key=0x100;ready=0;boot();assert(action && find(STATEFILE)<0);
     ready=1;boot();assert(!action && find(STATEFILE)<0);
     boot();assert(!action && find(STATEFILE)<0);
+    /* A loader can register CXMB without forwarding its start notification. */
+    reset();put(MS "a.ptf",ptf,sizeof(ptf));
+    assert(!launch_test());
+    cxmb=1;
+    assert(callback(&vsh)==0 && chained==1 && outcome==CONFLICT);
+    assert(!action && !strcmp(vmem+MENU_PATH,LIVE) && !strcmp(vmem+WALL_PATH,LIVE));
+    cxmb=0;
+    finish(0,NULL);
+    assert(!created && !cache.pending && !cache.active && find(STATEFILE)<0);
+    boot();assert(action==2 && find(STATEFILE)>=0);
     reset();put(MS "a.ptf",ptf,sizeof(ptf));
     assert(!launch_test());vmem[0x45c68]='?';callback(&vsh);finish(0,NULL);
     assert(!action && find(STATEFILE)<0 && !strcmp(vmem+MENU_PATH,LIVE));

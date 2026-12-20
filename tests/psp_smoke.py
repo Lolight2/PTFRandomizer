@@ -75,6 +75,7 @@ class Session:
         self.clock=options.get('clock',4000001)
         self.thread=self.handler=self.chains=self.calls=self.used=0
         self.inside=False
+        self.module_checks=[]
         self.vsh=options.get('present',False)
         self.done=False
         self.intr=False
@@ -142,16 +143,21 @@ class Session:
         if name=='sceKernelDcacheWritebackRange':
             assert self.inside
             self.flush.append((a,b));return 0
+        if name=='sceKernelFindModuleByName':
+            nm=self.text(a)
+            if self.inside:
+                # Only allow the final conflict check before a path is touched.
+                assert self.inside=='vsh_module' and not self.flush
+                assert nm in ('PTFTest','cxmb','CXMB','Cxmb')
+                self.module_checks.append(nm)
+            if nm=='vsh_module': return MOD if self.vsh else 0
+            return OTHER if nm==o.get('loaded') or nm in ('impose_plugin_module','scePaf_Module') else 0
         assert not self.inside, ('unexpected API in module callback',name)
         if name in ('sceKernelApplicationType','sceKernelInitKeyConfig'):return o.get('key',0x100)
         if name=='sceKernelGetModel': return o.get('model',3)
         if name=='sceKernelDevkitVersion':return o.get('fw',0x06060010)
         if name=='sceKernelInitApitype':return o.get('api',0)
         if name=='sceKernelGetSystemStatus':return o.get('status',0x20000)
-        if name=='sceKernelFindModuleByName':
-            nm=self.text(a)
-            if nm=='vsh_module': return MOD if self.vsh else 0
-            return OTHER if nm==o.get('loaded') or nm in ('impose_plugin_module','scePaf_Module') else 0
         if name=='sceKernelCpuSuspendIntr':self.intr=True;return 0x8123
         if name=='sceKernelCpuResumeIntr':assert self.intr and a==0x8123;self.intr=False;return 0
         if name=='sctrlHENSetStartModuleHandler':
@@ -264,7 +270,7 @@ class Session:
         assert self.invoke(syms['module_stop'])==bool(self.handler)
         return bool(self.handler)
     def notify(self,nm):
-        self.inside=True
+        self.inside=nm
         before=self.chains
         if nm=='vsh_module':
             self.vsh=True
@@ -302,7 +308,50 @@ class Session:
         assert current_index(self.files[self.folder+'P19.idx'])==(1 if key.endswith('.A') else 2,0)
         return chosen
 
+def conflict_timing():
+    for model,fw,folder in ((3,0x06060010,DIR),(4,0x06060110,EF)):
+        opts=dict(model=model,fw=fw,folder=folder,loader=DIR)
+        files=FILES.copy()
+        if folder==EF:files[EF+'PTFRandomizer.ini']=files.pop(INI)
+        history=folder+'last_theme.txt'
+        index=folder+'P19.idx'
+        Session(files,**opts).run()
+        assert current_index(files[index])==(1,0)
+        expected=Session(files.copy(),**opts).run()
+        for name in ('cxmb','CXMB','Cxmb','PTFTest'):
+            s=Session(files.copy(),loaded=name,**opts)
+            assert not s.boot() and not s.written and not s.handler and not s.thread
+            s.assert_paths()
+            for when in ('announced','missed','late'):
+                s=Session(files.copy(),**opts)
+                assert s.boot()
+                s.notify('ordinary_plugin')
+                if when=='announced':
+                    # Remember an event even when a later lookup finds nothing.
+                    s.notify(name)
+                elif when=='missed':
+                    # No notification. Only the pre-redirect lookup can see it.
+                    s.opt['loaded']=name
+                s.notify('vsh_module')
+                if when=='late':
+                    s.opt['loaded']=name
+                    s.notify(name)
+                    s.assert_paths(folder+'P19.B')
+                else:
+                    s.assert_paths()
+                    assert not s.flush
+                    if when=='missed':assert name in s.module_checks
+                    s.opt.pop('loaded',None)
+                s.report()
+                assert s.files[history]==files[history] and history not in s.written
+                assert s.files[folder+'P19.A']==files[folder+'P19.A']
+                assert current_index(s.files[index])==(1,0)
+                s.assert_paths(folder+'P19.B' if when=='late' else None)
+                assert Session(s.files,**opts).run()==expected
+    print('3000 and Go conflict order, missed event, late load and next clean shuffle passed')
+
 def matrix():
+    conflict_timing()
     for model in (0,1,2,3,4,6,8,10):
         for fw in (0x06060010,0x06060110):
             files=FILES.copy()
@@ -336,9 +385,6 @@ def matrix():
         s=Session(**opts);assert s.boot()
         s.notify('vsh_module');s.assert_paths();s.report()
         assert STATE not in s.files
-    for nm in ['cxmb','CXMB','PTFTest']:
-        s=Session();assert s.boot()
-        s.notify(nm);s.notify('vsh_module');s.assert_paths()
     s=Session();assert s.boot()
     s.clock+=9000000
     s.notify('vsh_module');s.assert_paths()

@@ -14,15 +14,15 @@ Thanks to u/Gabriel55ita on Reddit for suggesting this change.
 
 <p align="center"><a name="instructions"></a><img src="assets/instructions.png" width="800" alt="Instructions"></p>
 
-[Download 1.9 RC1 for a new installation](https://github.com/Lolight2/PTFRandomizer/releases/download/v1.9-rc1/PTFRandomizer-1.9-rc1.zip) · [Update an existing installation](https://github.com/Lolight2/PTFRandomizer/releases/download/v1.9-rc1/PTFRandomizer-1.9-rc1-update.zip)
+[Download 1.9 RC2 for a new installation](https://github.com/Lolight2/PTFRandomizer/releases/download/v1.9-rc2/PTFRandomizer-1.9-rc2.zip) · [Update an existing installation](https://github.com/Lolight2/PTFRandomizer/releases/download/v1.9-rc2/PTFRandomizer-1.9-rc2-update.zip)
 
-**Keep CXMB disabled. Using both plugins can cause startup crashes.** Use trusted PTF files and check how to open your custom firmware's recovery menu before installing.
+**Keep CXMB disabled.** If PTFRandomizer detects CXMB, it skips the theme change. Running both plugins can still cause crashes. Use themes you trust and make sure you know how to open your custom firmware’s recovery menu before installing.
 
 ### Updating
 
-Back up your plugin folder. Copy the `seplugins` folder from the **update ZIP** to the same drive and restart. It replaces only `PTFRandomizer.prx`. Keep your `PTFRandomizer.ini`, shuffle history, plugin entry and `PSP/THEME` collection.
+Back up your plugin folder and replace only `seplugins/PTFRandomizer/PTFRandomizer.prx` with the file from the **update ZIP**. Restart your PSP. Your settings, themes and place in the shuffle stay the same.
 
-On **PSP Go**, update both copies if you have two, and enable just one. Internal settings take priority. If your only settings file is on the Memory Stick, it stays in use. See the [Go instructions](GUIDE.md) if you have settings or history on both drives.
+On **PSP Go**, update both copies if you have two, and enable just one. Settings on internal storage take priority. If your only settings file is on the Memory Stick, it stays in use. See the [Go instructions](GUIDE.md) if you have settings or history on both drives.
 
 ### First installation
 
@@ -35,9 +35,7 @@ Keep the card inserted while the menu uses it. Leave room beside your settings f
 
 <p align="center"><img src="assets/compatibility.png" width="800" alt="Compatibility"></p>
 
-Use standard PSP `.ptf` themes on custom firmware. Version 1.9 RC1 targets the 6.60 and 6.61 menu layouts. If the menu layout differs, the plugin skips the change.
-
-Tested on **PSP-3000 with ARK 6.60** across two restarts and a return from an app. Other PSP models still need hardware confirmation for this version.
+PTFRandomizer is designed for standard `.ptf` themes on PSPs running 6.60 or 6.61 custom firmware. It skips the change if it doesn’t recognize the home menu. CXMB and `.ctf` themes are unsupported.
 
 <p align="center"><img src="assets/license.png" width="800" alt="License"></p>
 
@@ -46,12 +44,28 @@ Tested on **PSP-3000 with ARK 6.60** across two restarts and a return from an ap
 <details>
 <summary align="center"><img src="assets/technical-details.png" width="800" alt="Technical Details"></summary>
 
-When the home menu (XMB) starts, PTFRandomizer checks the selected theme and prepares a copy beside your settings. It alternates between `P19.A` and `P19.B` so it can keep the previous copy while preparing the next one.
+When the home menu (XMB) starts, PTFRandomizer checks the selected theme and prepares a copy beside your settings. It alternates between `P19.A` and `P19.B` so it can keep the previous copy while preparing the next one. The full path to a theme, including the drive and filename, must fit in 255 bytes.
+
+PTFRandomizer checks for CXMB at startup and listens for it while the menu loads. RC2 checks the loaded modules again just before changing the theme paths. This catches CXMB even if its startup notification was missed. The check cannot undo a theme change if CXMB starts later.
 
 For that session, the plugin changes two file paths in memory so the XMB reads both icons and wallpaper from the same copy. It never writes to `flash1`. Disable the plugin and restart to see your installed theme again.
 
 Edit [PTFRandomizer.ini](PTFRandomizer.ini) to choose when themes change. Set `ShuffleMode=0` for independent random picks. Some firmware reports a restart as a game exit, so leave both change options enabled to rotate in either case.
 
-The plugin tries another choice when it detects a missing or damaged theme. It saves progress in `last_theme.txt` alongside your settings after the menu starts. See the [full guide](GUIDE.md) for all settings, troubleshooting, removal and build instructions.
+The plugin tries another choice when it detects a missing or damaged theme. It saves progress in `last_theme.txt` alongside your settings after the menu starts. See the [full guide](GUIDE.md) for settings, troubleshooting and removal.
+
+RC1 was tested on a PSP-3000 with ARK 6.60. RC2’s additional CXMB check was tested in emulation only.
+
+### Building and testing
+
+With PSPDEV on your PATH, run `make dist` in a clean source tree. On Windows, `BUILD.bat` uses Docker and the PSPDEV image. Outputs go to `dist` and `PSP_ROOT/seplugins/PTFRandomizer`.
+
+The optional tests run on Linux with a C compiler, Python 3 and Unicorn 2.1. Keep PSPDEV tools including `psp-nm` and `psp-objdump` on your PATH. After building, run these commands.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror tests/test.c -o /tmp/ptf-test
+/tmp/ptf-test
+python3 tests/psp_smoke.py PTFRandomizer.elf
+```
 
 </details>

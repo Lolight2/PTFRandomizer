@@ -1118,6 +1118,9 @@ static int starting(SceModule *m)
     else if (vsh_time > 8000000u) outcome=EXPIRED;
     else if (!valid_segment(m->text_addr,m->nsegment,m->segmentaddr[0],segment_bytes))
         outcome=BAD_SEGMENT;
+    /* A plugin loaded since launch may have missed our start handler.
+     * Recheck the module list once, before changing either XMB path. */
+    else if (conflicts()) outcome=CONFLICT;
     else {
         char *p=(char *)(uintptr_t)m->text_addr;
         int r=redirect_pair(p,alias[slot],available,&matched);
@@ -1182,7 +1185,7 @@ static int launch(SceSize args, void *argp)
     unsigned api=sceKernelInitApitype();
     changing=api==PSP_INIT_APITYPE_VSH_EXITGAME ? g_change_on_game_return : g_change_on_boot;
     if (!g_change_on_boot && !g_change_on_game_return) return 1;
-    log_line("PTFRandomizer 1.9-rc1 model=%d fw=%08X api=%08X change=%d",
+    log_line("PTFRandomizer 1.9-rc2 model=%d fw=%08X api=%08X change=%d",
              sceKernelGetModel(),sceKernelDevkitVersion(),api,changing);
     log_line("base=%s shuffle=%d avoid=%d ms=%d ef=%d",g_base_dir,g_shuffle,
              g_avoid_repeat,g_scan_ms0,g_scan_ef0);
