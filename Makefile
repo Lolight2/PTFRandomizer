@@ -17,10 +17,12 @@ LIBDIR =
 # it expects hosted syscalls/locks that a VSH kernel plugin does not provide.
 # main.c carries tiny freestanding string/format helpers instead.
 # -lgcc is retained only for any compiler-generated arithmetic helpers.
-LIBS = -lgcc
+LIBS = -lpspsystemctrl_kernel -lgcc
 
 PSPSDK := $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak
+
+main.o: theme_route.h
 
 .PHONY: dist
 

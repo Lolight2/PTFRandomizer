@@ -1,14 +1,16 @@
-# PTFRandomizer 1.8 RC2
+# PTFRandomizer 1.9 RC1
 
-PTF Randomizer changes your PSP theme when you turn on the system or return from a game. By default, each `.ptf` file gets a turn before the next shuffle.
+Shuffle your PSP themes at startup and when you return to the home menu (XMB). Each usable theme gets a turn before the next shuffle. Themes load from your Memory Stick or your PSP Go’s internal storage, leaving your installed theme untouched.
 
-**Keep CXMB disabled. Using both plugins can cause startup crashes.**
+[Full installation](https://github.com/Lolight2/PTFRandomizer/releases/download/v1.9-rc1/PTFRandomizer-1.9-rc1.zip) · [PRX-only update](https://github.com/Lolight2/PTFRandomizer/releases/download/v1.9-rc1/PTFRandomizer-1.9-rc1-update.zip)
 
-PTFRandomizer writes themes to the PSP's internal storage (`flash1`). Frequent changes add wear. Damaged themes, faulty storage or a power loss during a change can corrupt data or prevent startup. Back up your settings and favorite theme, and check how to open your custom firmware's recovery menu before installing.
+**Keep CXMB disabled. Using both plugins can cause startup crashes.** Use trusted PTF files. Back up your settings and favorite theme, and check how to open your custom firmware's recovery menu before installing.
 
 ## Updating
 
-Back up your plugin folder and replace only `PTFRandomizer.prx`. Keep your settings, shuffle history and themes where they are. Restart your PSP after updating. On PSP Go, check the notes below first.
+1. Back up `seplugins/PTFRandomizer` and your plugin list. On PSP Go, read the storage notes below first.
+2. Copy the `seplugins` folder from the **update ZIP** to the same drive. Only `seplugins/PTFRandomizer/PTFRandomizer.prx` should be replaced. If you have the full installation ZIP, copy only that PRX.
+3. Keep your existing VSH entry, `PTFRandomizer.ini`, `last_theme.txt` and themes. Restart the PSP. There is no need to reapply an installed PTF.
 
 ### PSP Go
 
@@ -25,7 +27,7 @@ Keep the card inserted if it holds your settings or themes. Themes can stay in `
 
 1. Disable CXMB and copy the `seplugins` folder from the ZIP to the root of your Memory Stick or PSP Go internal storage.
 2. Put your `.ptf` files directly in `PSP/THEME`. Move any themes you want to skip into a subfolder.
-3. On your PSP, apply a custom theme under **Settings > Theme Settings > Theme**.
+3. With the plugin still disabled, apply a PTF once under **Settings > Theme Settings > Theme**.
 4. In your custom firmware's plugin manager, enable one copy of PTFRandomizer for **VSH** (the home menu). Restart your PSP.
 
 ### Manual installation
@@ -46,6 +48,12 @@ vsh, ms0:/seplugins/PTFRandomizer/PTFRandomizer.prx, on
 
 Use `ef0:` in that entry if you installed the plugin on PSP Go internal storage. Either installation can scan both locations.
 
+## Storage and themes
+
+Use complete PTF files between 320 bytes and 4 MiB. The full path, including the drive and filename, must fit in 255 bytes. Leave room beside the settings file for two copies of the largest theme and a small index. The standard installation uses `P19.A`, `P19.B` and `P19.idx`. The plugin creates them as needed. Keep your collection in `PSP/THEME`.
+
+The menu may read artwork throughout the session. Keep the card inserted and avoid USB mode while the XMB is using it. Turn the PSP off before removing the card. To apply a different installed theme manually, disable the plugin and restart first.
+
 ## Settings
 
 Edit `PTFRandomizer.ini`. Use `1` for on and `0` for off.
@@ -60,31 +68,31 @@ Edit `PTFRandomizer.ini`. Use `1` for on and `0` for off.
 | ScanEF0 | 1 | Include themes on PSP Go internal storage. |
 | Log | 0 | Save troubleshooting details in `PTFRandomizer.log` beside your settings. |
 
-Each file gets a turn, so two copies of the same theme can appear back to back. New themes may join the next round. Keep `last_theme.txt` writable and avoid restoring an older copy when you sync.
+Older INIs still work. Missing switches use the defaults above. Some firmware reports a restart as a game exit. Leave both change options enabled to rotate in either case. If one is off, a skipped start can reuse the previous working copy. Turning both off leaves the installed theme in use.
+
+Each path gets a turn, so two copies of the same theme can appear back to back. New themes may join the next round. Keep `last_theme.txt` writable and avoid restoring an older copy during sync.
 
 ## Troubleshooting
 
-- **The theme stays the same.** Check that the plugin is enabled for VSH, your files are in `PSP/THEME` and you have applied a custom theme once. Set `Log=1` temporarily to check what happened, then set it back to `0`.
-- **A theme change was interrupted.** Leave the PSP powered while it changes themes. The plugin tries to recover on the next change. It needs space in `flash1` for the new theme and sometimes a backup of the current one.
-- **The PSP has trouble starting.** Use your custom firmware's recovery menu to disable the plugin and check that CXMB is off.
+- **A file is missing or damaged.** The plugin tries another theme if it finds a problem. Some damaged images can still get through. Move any suspect theme out of `PSP/THEME`.
+- **The installed theme appears.** If the plugin cannot prepare a usable copy, it leaves your shuffle position alone. Check free space, the VSH entry and that you have applied a PTF once. If needed, set `Log=1` temporarily, then return it to `0`.
+- **Startup was interrupted.** The next start may use the installed theme. The plugin remembers the most recent unconfirmed selection and skips it until the file contents change or you reset the working files.
+- **The PSP has trouble starting.** Use your custom firmware's recovery menu to disable the plugin. Check that CXMB is off. Remove any suspect theme before trying again.
+- **Rotation stays stuck.** Disable the plugin, restart and back up the plugin folder. Move the plugin's `P19.A`, `P19.B` and `P19.idx` together out of the standard plugin folder. Preserve `last_theme.txt` and your INI. Leave unfamiliar files alone. Re-enable the plugin and restart.
 
 ## Removing the plugin
 
-Disable PTFRandomizer in your plugin manager, restart the PSP and choose your preferred theme. To return to an older version, back up your current settings and history, then restore the saved plugin folder while the plugin is disabled.
+Disable PTFRandomizer and restart to see your installed theme again. Back up the plugin folder before removing it.
 
 ## Compatibility
 
-Use standard PSP `.ptf` themes with custom firmware. Keep CXMB disabled.
-
-- **PSP Go** was tested with 1.8 RC2.
-- **PSP-3000** was tested with 1.8 RC1 on ARK.
-- **PSP-1000, PSP-2000 and PSP Street (E1000)** were tested with 1.7.
+Use standard PSP `.ptf` files on custom firmware. Version 1.9 RC1 checks for the 6.60 and 6.61 menu layouts and skips unrecognized layouts. It was tested on a PSP-3000 with ARK 6.60 across two restarts and a return from an app. Other models have not yet been confirmed on hardware for this version. Keep CXMB disabled.
 
 ## Development
 
 Build with PSPDEV on your PATH using `make dist` in a clean source tree. On Windows, `BUILD.bat` uses Docker and the PSPDEV image. Outputs go to `dist` and `PSP_ROOT/seplugins/PTFRandomizer`.
 
-To run the optional tests in a Linux environment with a C compiler and Python with Unicorn 2.1 installed, build the plugin first, then run
+For the optional tests, use Linux with a current C compiler, Python 3 and Unicorn 2.1. Keep PSPDEV tools including `psp-nm` and `psp-objdump` on your PATH. After building, run
 
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror tests/test.c -o /tmp/ptf-test
@@ -93,6 +101,10 @@ python3 tests/psp_smoke.py PTFRandomizer.elf
 ```
 
 These tests run on your computer without connecting a PSP.
+
+## Thanks
+
+Thanks to u/Gabriel55ita on Reddit for suggesting that themes load from the Memory Stick.
 
 ## License
 

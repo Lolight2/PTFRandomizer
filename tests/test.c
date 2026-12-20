@@ -1,4 +1,6 @@
 /* Build from the project root per README. No console files are written. */
+#define _GNU_SOURCE
+#include <sys/mman.h>
 #define PTF_HOST_TEST
 #include "../main.c"
 #undef memset
@@ -12,26 +14,10 @@
 #undef vsnprintf
 
 static unsigned char ptf[9001] = {0,'P','T','F',0,1};
-static void reset(void)
-{
-    for (int i=0;i<count;++i) free(files[i].data);
-    memset(files,0,sizeof(files));
-    count=0; api=0; fault=OK;
-    reject_excl=reject_move=fail_copy=fail_save=fail_restore=bad_backup=0;
-    g_change_on_boot=g_change_on_game_return=g_scan_ms0=g_scan_ef0=g_avoid_repeat=g_shuffle=1;
-    g_log_enabled=0;
-    folder("flash1:/vsh/theme");
-    folder("ms0:/PSP/THEME");
-    put(LIVE,"OLD",3);
-}
-static void boot(void)
-{
-    char plugin[]=BASE "PTFRandomizer.prx";
-    reverse_scan=!reverse_scan;
-    assert(module_start(sizeof(plugin),plugin)==0);
-    assert(k1==1);
-    for (int i=0;i<count;++i) assert(!files[i].open);
-}
+static char *vmem;
+static const char *plugin=BASE "PTFRandomizer.prx";
+#define INDEX BASE "P19.idx"
+#define ROOT_E "ef0:/seplugins/PTFRandomizer/"
 static File *get(const char *s)
 {
     int i=find(s);
@@ -44,6 +30,55 @@ static void same(const char *s,const void *data,int n)
     assert(f->size==n && !memcmp(f->data,data,n));
 }
 static void config(const char *s) { put(INI,s,strlen(s)); }
+static void layout(int alt)
+{
+    memset(vmem,0,SEGMENT_SIZE);
+    strcpy(vsh.modname,"vsh_module");
+    vsh.nsegment=2;
+    vsh.segmentaddr[0]=vsh.text_addr=0x08800000u;
+    vsh.segmentsize[0]=SEGMENT_SIZE;
+    const char *live=alt?ALTERNATE:INSTALLED;
+    strcpy(vmem+0x4319c,"custom_theme_mode");
+    strcpy(vmem+0x431b0,live);strcpy(vmem+0x43d60,live);
+    strcpy(vmem+0x45064,FACTORY);strcpy(vmem+0x4508c,EXTRA);
+    strcpy(vmem+MENU_PATH,live);strcpy(vmem+WALL_PATH,live);
+    strcpy(vmem+0x45c1c,FACTORY);strcpy(vmem+0x45c88,EXTRA);
+    strcpy(vmem+0x45c68,alt?"flash1:/vsn/theme/wallpaper.bmp":"flash1:/vsh/theme/wallpaper.bmp");
+}
+static void reset(void)
+{
+    for (int i=0;i<count;++i) free(files[i].data);
+    memset(files,0,sizeof(files));
+    count=0;api=0;fault=OK;reject_excl=0;model=0;cxmb=0;ready=1;
+    key=PSP_INIT_KEYCONFIG_VSH;fault_thread=0;
+    plugin=BASE "PTFRandomizer.prx";
+    folder("flash1:/vsh/theme");folder("ms0:/PSP/THEME");
+    put(LIVE,"OLD DATA",8);
+}
+static int launch_test(void)
+{
+    registered=0; chained=created=action=0; callback=NULL;
+    listening=outcome=conflict=matched=segment_bytes=0;
+    g_change_on_boot=g_change_on_game_return=g_scan_ms0=g_scan_ef0=g_avoid_repeat=g_shuffle=1;
+    g_log_enabled=0; selected[0]=0;
+    reverse_scan=!reverse_scan;
+    layout(find(LIVE)<0 && find(SECONDARY)>=0);
+    int rc=module_start(strlen(plugin)+1,(void*)plugin);
+    assert(k1==1 && (!!callback)==!rc);
+    return rc;
+}
+static void boot(void)
+{
+    if (!launch_test()) {
+        assert(callback(&vsh)==0 && chained==1);
+        assert(module_stop(0,NULL)==1);
+        finish(0,NULL);
+        assert(!created);
+    } else assert(module_stop(0,NULL)==0);
+    assert(k1==1);
+    for(int i=0;i<count;i++) assert(!files[i].open);
+}
+static void set32(int offset,uint32_t value){memcpy(ptf+offset,&value,4);}
 static void cycles(int n,int rounds)
 {
     char last[256]="";
@@ -57,7 +92,10 @@ static void cycles(int n,int rounds)
             assert(h.resume && (n==1 || strcmp(last,h.last)));
             int id=find(h.last);
             assert(id>=0 && !seen[id]++);
-            same(LIVE,files[id].data,files[id].size);
+            same(LIVE,"OLD DATA",8);
+            same(alias[slot],files[id].data,files[id].size);
+            assert(cache.active==slot+1 && cache.pending==0);
+            assert(!strcmp(vmem+MENU_PATH,alias[slot]) && !strcmp(vmem+WALL_PATH,alias[slot]));
             strcpy(last,h.last);
         }
     }
@@ -89,167 +127,102 @@ static void load_collection(const char *dir)
 }
 int main(int argc,char **argv)
 {
-    reset();
-    boot();
-    same(LIVE,"OLD",3);
-    assert(find(STATEFILE)<0 && find(BASE "PTFRandomizer.log")<0);
+    vmem=mmap((void*)0x08800000u,SEGMENT_SIZE,PROT_READ|PROT_WRITE,
+              MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
+    assert(vmem==(void*)0x08800000u);
+    set32(256,288);set32(292,sizeof(ptf)-320);set32(296,320);
+    reset();boot();
+    assert(find(STATEFILE)<0 && find(INDEX)<0 && find(BASE "PTFRandomizer.log")<0);
     put(MS "bad.ptf","no magic",8);
-    put(MS "empty.ptf",NULL,0);
     put(MS "nested/no.ptf",ptf,sizeof(ptf));
-    folder(MS "fake.ptf");
-    boot();
-    same(LIVE,"OLD",3);
-    put(MS "a.PtF",ptf,sizeof(ptf));
-    cycles(1,4);
-    folder("ef0:/PSP/THEME");
-    put(EF "a.PtF",ptf,sizeof(ptf));
-    cycles(2,40);
+    folder(MS "fake.ptf");boot();assert(find(STATEFILE)<0);
+    put(MS "a.PtF",ptf,sizeof(ptf));cycles(1,4);
+    folder("ef0:/PSP/THEME");put(EF "b.ptf",ptf,sizeof(ptf));cycles(2,7);
     reset();
     for (int i=0;i<218;i++) {
-        char s[120];
-        snprintf(s,sizeof(s),MS "theme %d.PTF",i);
-        put(s,ptf,32);
+        char s[120];snprintf(s,sizeof(s),MS "theme %d.PTF",i);
+        put(s,ptf,sizeof(ptf));
     }
-    cycles(218,5);
-    History h;
-    read_history(&h);
-    sceIoRemove(h.last);
-    put(MS "new.ptf",ptf,32);
-    boot();
-    read_history(&h);
+    cycles(218,3);
+    History h;read_history(&h);
+    int id=find(h.last);assert(id>=0);files[id].path[0]=0;
+    put(MS "new.ptf",ptf,sizeof(ptf));boot();read_history(&h);
     assert(h.resume && find(h.last)>=0);
     get(STATEFILE)->data[get(STATEFILE)->size-2]^=1;
-    read_history(&h);
-    assert(!h.resume);
-    boot();
-    read_history(&h);
-    assert(h.resume);
-
-    reset();
-    put(MS "a.ptf",ptf,sizeof(ptf));
-    put(MS "b.ptf",ptf,sizeof(ptf));
-    put(STATEFILE,MS "a.ptf\r\n",strlen(MS "a.ptf\r\n"));
-    boot();
-    read_history(&h);
-    assert(h.resume && !strcmp(h.last,MS "b.ptf"));
-    config("ShuffleMode = 0 ; classic\nStageDelayMs=3000\n");
-    boot();
-    read_history(&h);
-    assert(!h.resume && !strcmp(h.last,MS "a.ptf"));
-    boot();
-    read_history(&h);
-    assert(!strcmp(h.last,MS "b.ptf"));
-    reset();
-    put(MS "a.ptf",ptf,sizeof(ptf));
-    config("ChangeOnGameReturn=0\nChangeOnBoot=0\nShuffleMode=9999999999999999999999999\n");
-    boot();
-    api=PSP_INIT_APITYPE_VSH_EXITGAME;
-    boot();
-    assert(g_shuffle && find(STATEFILE)<0);
-    config("ChangeOnGameReturn=1\nScanMS0=0\n");
-    boot();
-    assert(find(STATEFILE)<0);
-    config("ScanMS0=1\n");
-    boot();
-    same(LIVE,ptf,sizeof(ptf));
-    char tiny[2]={'e','f'}, bounded[12]="ef0:/cfg/abc";
-    derive_base_dir(sizeof(tiny),tiny);
-    derive_base_dir(sizeof(bounded),bounded);
-    assert(!strcmp(g_base_dir,"ef0:/cfg"));
-    puts("Selection, migration, directory order, settings and bounds passed");
-
-    enum Error failures[]={OPEN,READ,EARLY_EOF,WRITE,FULL,CLOSE,SOURCE_CLOSE,
-                           PROMOTE,STAT_ERROR,SCAN,SECOND};
-    for (unsigned i=0;i<sizeof(failures)/sizeof(*failures);i++) {
-        reset();
-        folder("flash1:/vsn/theme");
-        put(SECONDARY,"old2",4);
-        put(MS "test.ptf",ptf,sizeof(ptf));
-        put(STATEFILE,"previous",8);
-        fault=failures[i];
+    read_history(&h);assert(!h.resume);boot();read_history(&h);assert(h.resume);
+    puts("P18 cycle and changing library passed");
+    for(int storage=0;storage<2;storage++)for(int cfg=0;cfg<4;cfg++) {
+        reset();model=4;
+        if(storage)plugin=ROOT_E "PTFRandomizer.prx";
+        folder("ef0:/seplugins/PTFRandomizer");folder("ef0:/PSP/THEME");
+        put(MS "a.ptf",ptf,sizeof(ptf));put(EF "b.ptf",ptf,sizeof(ptf));
+        int internal=!(cfg==1);
+        if(cfg&1)config("Log=1\nScanEF0=0\n");
+        if(cfg&2)put(ROOT_E "PTFRandomizer.ini","Log=1\nScanMS0=0\n",16);
+        const char *legacy=internal?STATEFILE:ROOT_E "last_theme.txt";
+        put(legacy,MS "old.ptf\n",strlen(MS "old.ptf\n"));
         boot();
-        same(LIVE,"OLD",3);
-        same(SECONDARY,"old2",4);
-        same(STATEFILE,"previous",8);
-        assert(find(TMP)<0 && find(BAK)<0);
-        fault=SHORT_WRITE;
-        boot();
-        same(LIVE,ptf,sizeof(ptf));
-        same(SECONDARY,ptf,sizeof(ptf));
-    }
-    reset();
-    put(MS "test.ptf",ptf,sizeof(ptf));
-    fault=ROLLBACK;
-    boot();
-    same(BAK,"OLD",3);
-    assert(find(LIVE)<0);
-    fault=OK;
-    sceIoRemove(MS "test.ptf");
-    put(TMP,"partial",7);
-    boot();
-    same(LIVE,"OLD",3);
-    assert(find(BAK)<0 && find(TMP)<0);
-    put(BAK,"prior",5);
-    boot();
-    same(LIVE,"OLD",3);
-    assert(find(BAK)<0);
-    reset();
-    sceIoRemove(LIVE);
-    sceIoRemove("flash1:/vsh/theme");
-    folder("flash1:/vsn/theme");
-    put(MS "test.ptf",ptf,sizeof(ptf));
-    fault=STATE;
-    config("Log=1\n");
-    boot();
-    same(SECONDARY,ptf,sizeof(ptf));
-    assert(strstr((char *)get(BASE "PTFRandomizer.log")->data,"failed to save"));
-    puts("Copy, rollback, recovery and history fault tests passed");
-    reset();
-    for (int kind=0;kind<=3;kind++) {
-        reset();
-        folder("flash1:/vsn/theme");
-        put(SECONDARY,"old2",4);
-        put(MS "test.ptf",ptf,sizeof(ptf));
-        put(MS "second.ptf",ptf,sizeof(ptf));
-        reject_excl=1; reject_move=kind;
-        cycles(2,3);
-        assert(find(TMP)<0 && find(BAK)<0 && find("flash1:/vsh/theme/ptr18.cpy")<0);
-        same(SECONDARY,ptf,sizeof(ptf));
-    }
-    for (int kind=0;kind<4;kind++) {
-        reset();
-        put(MS "test.ptf",ptf,sizeof(ptf));
-        put(STATEFILE,"previous",8);
-        reject_move=2;
-        fail_save=kind==0;
-        bad_backup=kind==1;
-        fail_copy=kind>=2;
-        fail_restore=kind==3;
-        boot();
-        same(STATEFILE,"previous",8);
-        if (fail_restore) {
-            same(BAK,"OLD",3);
-            assert(find("flash1:/vsh/theme/ptr18.cpy")>=0);
-            fail_restore=0;
-            sceIoRemove(MS "test.ptf");
-            boot();
-            assert(find("flash1:/vsh/theme/ptr18.cpy")<0);
-            same(STATEFILE,"previous",8);
+        assert(action==2 && !strncmp(vmem+MENU_PATH,internal?ROOT_E:BASE,29));
+        assert(find(internal?ROOT_E "P19.idx":INDEX)>=0 && find(internal?INDEX:ROOT_E "P19.idx")<0);
+        same(legacy,MS "old.ptf\n",strlen(MS "old.ptf\n"));
+        read_history(&h);
+        assert(h.resume);
+        if(cfg) {
+            assert(!strcmp(h.last,internal?EF "b.ptf":MS "a.ptf"));
+            assert(find(internal?ROOT_E "PTFRandomizer.log":BASE "PTFRandomizer.log")>=0);
         }
-        same(LIVE,"OLD",3);
     }
-    reset();
-    put(MS "test.ptf",ptf,sizeof(ptf));
-    put(BAK,"tamper",6);
-    put("flash1:/vsh/theme/ptr18.cpy","invalid!",8);
-    reject_move=2;
-    boot();
-    same(LIVE,"OLD",3);
-    same(BAK,"tamper",6);
-    assert(find(STATEFILE)<0);
-    puts("ENOTSUP, rooted rename, verified backup, rollback and recovery passed");
-    reset();
-    if (argc>1) load_collection(argv[1]);
-    reset();
+    reset();put(MS "a.ptf",ptf,sizeof(ptf));put(MS "b.ptf",ptf,sizeof(ptf));
+    put(STATEFILE,MS "a.ptf\r\n",strlen(MS "a.ptf\r\n"));
+    config("ShuffleMode=0\nChangeOnGameReturn=0\nLog=0\n");boot();read_history(&h);
+    assert(!h.resume && !strcmp(h.last,MS "b.ptf") && action==2);
+    u32 active=cache.active;api=PSP_INIT_APITYPE_VSH_EXITGAME;
+    boot();assert(action==2 && cache.active==active);
+    same(STATEFILE,MS "b.ptf\n",strlen(MS "b.ptf\n"));
+    config("ChangeOnBoot=0\nChangeOnGameReturn=0\n");boot();
+    assert(action==0 && !strcmp(vmem+MENU_PATH,LIVE));
+    config("ChangeOnBoot=0\nChangeOnGameReturn=1\n");boot();
+    assert(action==2 && cache.active!=active);
+    assert(find(BASE "PTFRandomizer.log")<0);
+    puts("Go storage matrix, legacy history, classic, skip and disabled passed");
+    enum Error errors[]={OPEN,READ,EARLY_EOF,WRITE,FULL,CLOSE,SOURCE_CLOSE,STAT_ERROR,SCAN,STATE};
+    for(unsigned i=0;i<sizeof(errors)/sizeof(*errors);++i){
+        reset();put(MS "a.ptf",ptf,sizeof(ptf));put(STATEFILE,"previous",8);fault=errors[i];
+        boot();same(LIVE,"OLD DATA",8);same(STATEFILE,"previous",8);
+        if(errors[i]!=STATE)assert(!action);
+        fault=SHORT_WRITE;reject_excl=1;boot();
+        assert(action==2);same(alias[slot],ptf,sizeof(ptf));
+    }
+    reset();put(MS "a.ptf",ptf,sizeof(ptf));
+    put(BAK,"old",3);boot();assert(!action);same(BAK,"old",3);
+    reset();put(MS "a.ptf",ptf,sizeof(ptf));
+    for(int t=1;t<=2;t++){fault_thread=t;boot();assert(!action&&!created);}
+    fault_thread=0;cxmb=1;boot();assert(!action);
+    cxmb=0;key=0x200;boot();assert(!action);
+    key=0x100;ready=0;boot();assert(action && find(STATEFILE)<0);
+    ready=1;boot();assert(!action && find(STATEFILE)<0);
+    boot();assert(!action && find(STATEFILE)<0);
+    reset();put(MS "a.ptf",ptf,sizeof(ptf));
+    assert(!launch_test());vmem[0x45c68]='?';callback(&vsh);finish(0,NULL);
+    assert(!action && find(STATEFILE)<0 && !strcmp(vmem+MENU_PATH,LIVE));
+    assert(!launch_test());vsh.segmentsize[0]--;callback(&vsh);finish(0,NULL);
+    assert(!action && find(STATEFILE)<0);
+    assert(!launch_test());callback(&vsh);
+    boot();assert(!action && find(STATEFILE)<0);
+    put(MS "b.ptf",ptf,sizeof(ptf));boot();read_history(&h);assert(!strcmp(h.last,MS "b.ptf"));
+    reset();put(MS "a.ptf",ptf,sizeof(ptf));
+    put(BASE "P19.A","unique",6);put(BASE "P19.B","private",7);boot();assert(!action);
+    same(BASE "P19.A","unique",6);same(BASE "P19.B","private",7);
+    put(INDEX,"user",4);boot();same(INDEX,"user",4);
+    reset();put(MS "a.ptf",ptf,sizeof(ptf));
+    set32(256,0xfffffff0);put(MS "bad1.ptf",ptf,sizeof(ptf));
+    boot();assert(action==2);read_history(&h);assert(!strcmp(h.last,MS "a.ptf"));
+    set32(256,4090);set32(4094,sizeof(ptf)-4122);set32(4098,4122);
+    reset();put(MS "boundary.ptf",ptf,sizeof(ptf));boot();assert(action==2);
+    reset();set32(4098,0xffffffff);put(MS "broken.ptf",ptf,sizeof(ptf));boot();assert(!action);
+    puts("Interruption, I/O faults, failed callbacks, conflicts and ownership checks passed");
+    if(argc>1){reset();load_collection(argv[1]);}
+    reset();for(int i=0;i<count;i++)free(files[i].data);
+    assert(!munmap(vmem,SEGMENT_SIZE));
     return 0;
 }

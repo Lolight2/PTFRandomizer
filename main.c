@@ -1,8 +1,8 @@
 /*
  * PTFRandomizer - PSP VSH plugin
  *
- * Selects and installs a random PTF synchronously during VSH plugin startup,
- * before XMB can consume a mixture of old/new theme resources.
+ * Checks a private copy before VSH starts. Redirects the two theme reads
+ * in this XMB session only. Never opens flash storage for writing.
  * Scanning is deliberately non-recursive: subfolders are always ignored.
  * Designed for PSP 1000/3000 on ARK and PSP Go on PRO/Infinity.
  *
@@ -19,11 +19,15 @@
 #include <pspthreadman.h>
 #include <pspinit.h>
 #include <pspsysmem_kernel.h>
+#include <psploadcore.h>
+#include <systemctrl.h>
 #endif
 
 #include <stdarg.h>
+#include <stdint.h>
+#include "theme_route.h"
 
-PSP_MODULE_INFO("PTFRandomizer", PSP_MODULE_KERNEL, 1, 8);
+PSP_MODULE_INFO("PTFRandomizer", PSP_MODULE_KERNEL | PSP_MODULE_SINGLE_LOAD | PSP_MODULE_SINGLE_START, 1, 9);
 PSP_MAIN_THREAD_ATTR(0);
 
 #define MAX_PATH_LEN 256
@@ -270,6 +274,11 @@ static int g_scan_ms0 = DEFAULT_SCAN_MS0;
 static int g_scan_ef0 = DEFAULT_SCAN_EF0;
 static int g_log_enabled = DEFAULT_LOG_ENABLED;
 static int g_shuffle = DEFAULT_SHUFFLE;
+#define MAX_CHOICES 8
+static u32 rejected[MAX_CHOICES];
+static unsigned rejected_count;
+static unsigned char history_copy[MAX_PATH_LEN+32];
+static int history_size;
 
 static SceKernelUtilsMt19937Context g_rng;
 
@@ -329,6 +338,13 @@ static void log_line(const char *fmt, ...)
     va_end(ap);
 
     int old_k1 = pspSdkSetK1(0);
+    SceIoStat st;
+    int sr=sceIoGetstat(g_log_path,&st);
+    if ((sr<0 && (u32)sr!=0x80010002u) ||
+        (sr>=0 && (st.st_size>65536-512 || (st.st_attr & FIO_SO_IFDIR)))) {
+        pspSdkSetK1(old_k1);
+        return;
+    }
     SceUID fd = sceIoOpen(g_log_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
     if (fd >= 0) {
         sceIoWrite(fd, line, strlen(line));
@@ -462,24 +478,36 @@ static int parse_switch(const char *line, const char *key, int *out)
     return 1;
 }
 
-static void load_config(void)
-{
-    int old_k1 = pspSdkSetK1(0);
-    SceUID fd = sceIoOpen(g_config_path, PSP_O_RDONLY, 0777);
-    if (fd < 0) {
-        pspSdkSetK1(old_k1);
-        log_line("config: not found, using defaults");
-        return;
-    }
+static int status(const char *path, SceIoStat *st);
+static int read_exact(int fd, void *data, unsigned n);
 
+/* A positive short read is not EOF. Require the complete measured file and
+ * its end before treating a switch, history snapshot or index as authoritative. */
+static int read_small(const char *path, void *buf, unsigned capacity, int *length)
+{
+    SceIoStat st;
+    int present = status(path, &st);
+    if (present <= 0) return present;
+    if (st.st_size < 0 || st.st_size > capacity) return -1;
+    int fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0) return -1;
+    unsigned char extra;
+    int n = (int)st.st_size;
+    int ok = !read_exact(fd, buf, (unsigned)n) && sceIoRead(fd, &extra, 1) == 0;
+    if (sceIoClose(fd) < 0 || !ok) return -1;
+    *length = n;
+    return 1;
+}
+
+static int load_config(void)
+{
     /* No worker runs concurrently. Reuse the copy buffer to spare kernel stack. */
     char *buf = (char *)g_io_buffer;
-    int len = sceIoRead(fd, buf, IO_BUFFER_SIZE - 1);
-    sceIoClose(fd);
-    pspSdkSetK1(old_k1);
-    if (len <= 0)
-        return;
+    int len;
+    int rc = read_small(g_config_path, buf, IO_BUFFER_SIZE-1, &len);
+    if (rc <= 0) return rc;
     buf[len] = '\0';
+    if (strlen(buf) != (size_t)len) return -1;
 
     char *p = buf;
     while (*p) {
@@ -504,7 +532,7 @@ static void load_config(void)
             break;
         p = eol + 1;
     }
-
+    return 0;
 }
 
 /* A cycle is a seeded ordering of full paths. Keeping the last path and
@@ -548,6 +576,7 @@ static int read_history(History *h)
     int old = pspSdkSetK1(0);
     /* Read a sole legacy cursor in place. All saves use the selected root.
      * A failed probe must not look like permission to start a new cycle. */
+    history_size = -1;
     const char *path = g_state_path;
     char alternate[MAX_PATH_LEN];
     int go = sceKernelGetModel() == 4;
@@ -561,13 +590,16 @@ static int read_history(History *h)
         }
         if (have <= 0) { pspSdkSetK1(old); return have; }
     }
-    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
     char *buf = (char *)g_io_buffer;
-    int n = fd < 0 ? -1 : sceIoRead(fd, buf, MAX_PATH_LEN + 32);
-    if (fd >= 0 && sceIoClose(fd) < 0) n = -1;
+    int n;
+    int loaded = read_small(path, buf, sizeof(history_copy)-1, &n);
     pspSdkSetK1(old);
-    if (n < 0 && go) return -1;
-    if (n <= 0) return 0;
+    if (loaded <= 0) return go ? -1 : loaded;
+    if (path == g_state_path) {
+        memcpy(history_copy,buf,n);
+        history_size=n;
+    }
+    if (!n) return 0;
     buf[n] = 0;
     char *next = strchr(buf, '\n');
     if (next) *next++ = 0;
@@ -590,11 +622,20 @@ static int write_all(SceUID fd, const void *buf, int n)
     const unsigned char *p = buf;
     while (n > 0) {
         int w = sceIoWrite(fd, p, n);
-        if (w <= 0) return w < 0 ? w : -1;
+        if (w <= 0 || w > n) return w < 0 ? w : -1;
         p += w;
         n -= w;
     }
     return 0;
+}
+
+static int snapshot_matches(const unsigned char *expected, int length)
+{
+    unsigned char check[MAX_PATH_LEN+32];
+    int n;
+    int present=read_small(g_state_path,check,sizeof(check),&n);
+    if (present <= 0) return !present && length < 0;
+    return n==length && !memcmp(check,expected,n);
 }
 
 static int save_history(const char *path, u32 seed)
@@ -610,17 +651,27 @@ static int save_history(const char *path, u32 seed)
         fmt_uint(buf, IO_BUFFER_SIZE, &n, path_hash(path, seed), 16, 8, 1, 0);
         buf[n++] = '\n';
     }
-    int old = pspSdkSetK1(0);
+    if (!snapshot_matches(history_copy,history_size)) return -1;
     SceUID fd = sceIoOpen(g_state_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    int r = fd < 0 ? fd : write_all(fd, buf, (int)n);
-    if (fd >= 0 && sceIoClose(fd) < 0) r = -1;
-    pspSdkSetK1(old);
-    return r;
+    if (fd < 0) return fd;
+    int r = write_all(fd,buf,(int)n);
+    if (sceIoClose(fd)<0) r=-1;
+    if (!r && snapshot_matches((unsigned char *)buf,(int)n)) return 0;
+    /* Best effort restore after an operating error. Never touch the other
+     * Go volume. Power loss during a media write cannot be made atomic. */
+    if (history_size>=0) {
+        fd=sceIoOpen(g_state_path,PSP_O_WRONLY | PSP_O_TRUNC,0777);
+        if (fd>=0) {
+            write_all(fd,history_copy,history_size);
+            sceIoClose(fd);
+        }
+    } else sceIoRemove(g_state_path);
+    return -1;
 }
 
 typedef struct {
     u32 seed, cursor, best, opposite;
-    int count, candidates, resume, check_headers;
+    int count, candidates, resume;
     char choice[MAX_PATH_LEN], other[MAX_PATH_LEN];
 } ThemePick;
 
@@ -635,19 +686,13 @@ static int valid_prefix(const unsigned char *p)
     return p[0] == 0 && p[1] == 'P' && p[2] == 'T' && p[3] == 'F';
 }
 
-/* Retry with header filtering only if the original selection was malformed. */
-static int check_header(const char *path)
-{
-    unsigned char magic[4];
-    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
-    if (fd < 0) return 0;
-    int n = sceIoRead(fd, magic, sizeof(magic));
-    return sceIoClose(fd) >= 0 && n == 4 && valid_prefix(magic);
-}
-
 static void consider_theme(ThemePick *p, const char *path, const History *h)
 {
-    if (p->check_headers && !check_header(path)) return;
+    if (rejected_count) {
+        u32 id=path_hash(path,0);
+        for (unsigned i=0;i<rejected_count;i++)
+            if (id==rejected[i]) return;
+    }
     ++p->count;
     if (!g_shuffle) {
         if (g_avoid_repeat && !strcmp(path, h->last)) {
@@ -690,7 +735,10 @@ static int scan_theme_dir(const char *dir, ThemePick *p, const History *h)
         if (r <= 0) break;
         ent.d_name[sizeof(ent.d_name) - 1] = 0;
         if (!(ent.d_stat.st_attr & FIO_SO_IFDIR) &&
-            ent.d_stat.st_size >= 8 && ends_with_ptf(ent.d_name)) {
+            ent.d_stat.st_size >= 320 && ent.d_stat.st_size <= 4*1024*1024 &&
+            !strchr(ent.d_name,'/') && !strchr(ent.d_name,'\\') &&
+            !strchr(ent.d_name,':') && !strchr(ent.d_name,'\n') && !strchr(ent.d_name,'\r') &&
+            ends_with_ptf(ent.d_name)) {
             char path[MAX_PATH_LEN];
             if (join_path(path, sizeof(path), dir, ent.d_name) == 0)
                 consider_theme(p, path, h);
@@ -701,7 +749,7 @@ static int scan_theme_dir(const char *dir, ThemePick *p, const History *h)
     return r;
 }
 
-static int pick_theme(ThemePick *p, const History *h, int check_headers)
+static int pick_theme(ThemePick *p, const History *h)
 {
     char card_themes[] = "xx0:/PSP/THEME";
     set_volume(card_themes, 0);
@@ -709,7 +757,6 @@ static int pick_theme(ThemePick *p, const History *h, int check_headers)
     for (;;) {
         memset(p, 0, sizeof(*p));
         p->resume = resume;
-        p->check_headers = check_headers;
         if (g_shuffle) {
             p->seed = resume ? h->seed : sceKernelUtilsMt19937UInt(&g_rng);
             p->cursor = path_hash(h->last, p->seed & ~REVERSE);
@@ -732,389 +779,461 @@ static int pick_theme(ThemePick *p, const History *h, int check_headers)
     }
 }
 
-/* Stage first. Only the ENOTSUP path may copy over an existing live file,
- * after saving and verifying its backup and recording rollback intent. */
+/* Cache names fit the 34 visible bytes in the original XMB path. Never
+ * derive the destination from the theme or from an entry in last_theme.txt. */
+#define MAX_PTF (4u * 1024u * 1024u)
+#define BAD_PTF 1
+#define MISSING 0x80010002u
+#define UNSUPPORTED 0x80010086u
+#define HASH_INIT 2166136261u
+#define CACHE_MAGIC 0x33435450u
+typedef struct { u32 bytes, hash; } Stamp;
 typedef struct {
-    const char *dir, *live, *tmp, *backup, *marker;
-    int available, existed, selected, staged, moved, installed, copying;
-} Target;
-
-#define TARGET(d) {d, d "/custom_theme.dat", d "/ptr18.tmp", d "/ptr18.bak", d "/ptr18.cpy", 0,0,0,0,0,0,0}
-#define BAD_HEADER 1
-
-/* Distinguish a missing file from an I/O failure during recovery. */
-static int file_status(const char *path)
+    u32 magic, active, pending, generation, blocked, blocked_hash;
+    Stamp file[2];
+    u32 path_id[2];
+    u32 check;
+} Cache;
+_Static_assert(sizeof(Cache) == 52, "cache layout");
+static Cache cache, disk;
+static int disk_record;
+static char index_name[MAX_PATH_LEN], alias[2][PATH_BYTES];
+static char selected[MAX_PATH_LEN];
+static u32 selected_seed;
+static unsigned slot, available, began;
+static int changing;
+static int status(const char *path, SceIoStat *st)
 {
-    SceIoStat st;
-    memset(&st, 0, sizeof(st));
-    int r = sceIoGetstat(path, &st);
-    if ((u32)r == 0x80010002u) return 0;
-    if (r < 0 || (st.st_attr & FIO_SO_IFDIR)) return -1;
+    memset(st,0,sizeof(*st));
+    int r = sceIoGetstat(path,st);
+    if ((u32)r == MISSING) return 0;
+    if (r < 0 || (st->st_attr & FIO_SO_IFDIR) || FIO_S_ISDIR(st->st_mode) ||
+        ((st->st_mode & FIO_S_IFMT) && !FIO_S_ISREG(st->st_mode))) return -1;
     return 1;
 }
 
-#define UNSUPPORTED ((int)0x80010086u)
-
-static int failure(const char *op, const char *path, int err)
+static u32 sum_bytes(u32 hash, const void *buf, unsigned n)
 {
-    log_line("install: %s %s (%08X)", op, path, (u32)err);
+    const unsigned char *p = buf;
+    while (n--) hash = (hash ^ *p++) * 16777619u;
+    return hash;
+}
+
+static int read_exact(int fd, void *data, unsigned n)
+{
+    unsigned char *out = data;
+    while (n) {
+        int got = sceIoRead(fd,out,n);
+        if (got <= 0 || (unsigned)got > n) return -1;
+        out += got;
+        n -= got;
+    }
+    return 0;
+}
+
+static int valid_record(const Cache *c)
+{
+    return c->magic == CACHE_MAGIC && c->active <= 2 && c->pending <= 2 &&
+           sum_bytes(HASH_INIT,c,sizeof(*c)-sizeof(c->check)) == c->check;
+}
+
+/* Each update goes to the older half. If a write tears, the previous
+ * checked record remains usable. Unknown files never authorize an edit. */
+static int read_index(Cache *c)
+{
+    Cache pair[2];
+    int n;
+    int r=read_small(index_name,pair,sizeof(pair),&n);
+    if (r<=0) return r;
+    int first=n>=(int)sizeof(Cache) && valid_record(pair);
+    int second=n==(int)sizeof(pair) && valid_record(pair+1);
+    if (!first && !second) return -1;
+    if (first && second && pair[0].generation+1 != pair[1].generation &&
+        pair[1].generation+1 != pair[0].generation) return -1;
+    int i=second && (!first || pair[0].generation+1 == pair[1].generation);
+    memcpy(c,pair+i,sizeof(*c));
+    return i+1;
+}
+
+static int create_output(const char *path, int exists)
+{
+    if (exists) return sceIoOpen(path,PSP_O_WRONLY | PSP_O_TRUNC,0777);
+    int fd = sceIoOpen(path,PSP_O_WRONLY | PSP_O_CREAT | PSP_O_EXCL,0777);
+    if ((u32)fd == UNSUPPORTED) {
+        SceIoStat st;
+        if (status(path,&st) == 0) fd = sceIoOpen(path,PSP_O_WRONLY | PSP_O_CREAT,0777);
+    }
+    return fd;
+}
+
+static int index_unchanged(void)
+{
+    Cache cur;
+    return read_index(&cur) == disk_record &&
+           (!disk_record || !memcmp(&cur,&disk,sizeof(cur)));
+}
+
+static int save_index(void)
+{
+    if (!index_unchanged()) return -1;
+    cache.generation=disk_record ? disk.generation+1 : 1;
+    cache.check = sum_bytes(HASH_INIT,&cache,sizeof(cache)-sizeof(cache.check));
+    int fd=disk_record ? sceIoOpen(index_name,PSP_O_WRONLY,0) : create_output(index_name,0);
+    if (fd < 0) return -1;
+    int target=disk_record==1 ? 2 : 1;
+    int offset=target==2 ? (int)sizeof(Cache) : 0;
+    int r=0;
+    if (offset && sceIoLseek32(fd,offset,PSP_SEEK_SET)!=offset) r=-1;
+    if (!r) r=write_all(fd,&cache,sizeof(cache));
+    if (sceIoClose(fd)<0) r=-1;
+    Cache verify;
+    if (read_index(&verify)!=target || memcmp(&cache,&verify,sizeof(cache))) {
+        /* Remove a failed first creation only while it is still our prefix. */
+        int n;
+        if (!disk_record && read_small(index_name,&verify,sizeof(verify),&n)==1 &&
+            n<(int)sizeof(verify) && !memcmp(&cache,&verify,n)) sceIoRemove(index_name);
+        return -1;
+    }
+    memcpy(&disk,&verify,sizeof(disk));
+    disk_record=target;
+    if (r<0) return -1;
+    return 0;
+}
+
+static int cache_init(void)
+{
+    if (join_path(index_name,sizeof(index_name),g_base_dir,"P19.idx")) return -1;
+    for (int i=0;i<2;++i) {
+        const char *leaf = i ? "P19.B" : "P19.A";
+        size_t n = strlen(g_base_dir);
+        if (n > 28) leaf = n <= 30 ? (i ? "19B" : "19A") : (i ? "B" : "A");
+        memset(alias[i],0,PATH_BYTES);
+        if (join_path(alias[i],PATH_BYTES,g_base_dir,leaf)) return -1;
+    }
+    memset(&cache,0,sizeof(cache));
+    disk_record = read_index(&disk);
+    if (disk_record < 0) return -1;
+    if (disk_record) memcpy(&cache,&disk,sizeof(cache));
+    else cache.magic = CACHE_MAGIC;
+    if (cache.pending) {
+        /* Give the installed theme a clean start. A repaired file with
+         * different contents is eligible again even at the same path. */
+        cache.blocked=cache.path_id[cache.pending-1];
+        cache.blocked_hash=cache.file[cache.pending-1].hash;
+        log_line("interrupted startup, skipping path id %08X",cache.blocked);
+        if (cache.pending == cache.active) cache.active = 0;
+        cache.pending = 0;
+        save_index();
+        return -1;
+    }
+    return 0;
+}
+
+static u32 little32(const unsigned char *p)
+{
+    return p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
+}
+
+/* Bound the header's offset table and each present section. A standard
+ * PTF has a 256 byte prefix, then eight offsets and 32 byte section headers.
+ * The contents of the images are still the responsibility of the XMB. */
+static int offsets(const unsigned char *b, unsigned bytes, u32 table[9])
+{
+    if (bytes < 320 || !valid_prefix(b)) return 0;
+    unsigned n=0;
+    for (int i=0;i<8;i++) {
+        unsigned at = little32(b+256+i*4);
+        if (!at) continue;
+        if (at < 288 || at > bytes-32 || (n && at < table[n-1]+32)) return 0;
+        table[n++] = at;
+    }
+    table[n] = bytes;
+    return (int)n;
+}
+
+/* A bad or vanished input can be skipped. An output error stops this boot.
+ * Section headers can straddle the 4 KiB boundary. */
+static int stream_ptf(const char *path, const char *dst, int exists, Stamp *result)
+{
+    SceIoStat st;
+    if (status(path,&st) != 1) return BAD_PTF;
+    if (st.st_size < 320 || st.st_size > MAX_PTF) return BAD_PTF;
+    unsigned bytes = (unsigned)st.st_size, pos = 0;
+    int fd = sceIoOpen(path, PSP_O_RDONLY,0);
+    if (fd < 0) return BAD_PTF;
+    int out=-1, err=0, sections=0, part=0;
+    u32 table[9], hash=HASH_INIT;
+    unsigned char header[12];
+    while (pos < bytes) {
+        unsigned len = bytes-pos;
+        if (len>IO_BUFFER_SIZE) len=IO_BUFFER_SIZE;
+        if (read_exact(fd,g_io_buffer,len)) { err=BAD_PTF; break; }
+        if (!pos) {
+            sections = offsets(g_io_buffer,bytes,table);
+            if (!sections) { err=BAD_PTF; break; }
+            if (dst) {
+                out=create_output(dst,exists);
+                if (out<0) { err=-1; break; }
+            }
+        }
+        while (part < sections && table[part] < pos+len) {
+            unsigned at=table[part];
+            unsigned begin=at>pos ? at : pos;
+            unsigned end=at+sizeof(header);
+            if (end>pos+len) end=pos+len;
+            memcpy(header+(begin-at),g_io_buffer+(begin-pos),end-begin);
+            if (end<at+sizeof(header)) break;
+            unsigned start=little32(header+8), amount=little32(header+4);
+            if (start<at+32 || start>table[part+1] ||
+                amount>table[part+1]-start) { err=BAD_PTF; break; }
+            ++part;
+        }
+        if (err) break;
+        hash=sum_bytes(hash,g_io_buffer,len);
+        if (out>=0 && write_all(out,g_io_buffer,len)<0) { err=-1; break; }
+        pos+=len;
+    }
+    if (!err && (part!=sections || sceIoRead(fd,g_io_buffer,1)!=0)) err=BAD_PTF;
+    if (sceIoClose(fd)<0 && !err) err=BAD_PTF;
+    if (out>=0) {
+        if (sceIoClose(out)<0) err=-1;
+        if (err && sceIoRemove(dst)<0) err=-1; /* only the inactive file opened above */
+    }
+    if (!err) { result->bytes=bytes; result->hash=hash; }
     return err;
 }
 
-/* Retry only the reserved temporary file, and only if still absent. */
-static int open_stage(const char *path)
+static int checked(unsigned id)
 {
-    int fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_EXCL, 0777);
-    if (fd == UNSUPPORTED && file_status(path) == 0) {
-        log_line("compat: exclusive create unsupported %s (%08X)", path, (u32)fd);
-        fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    }
-    return fd < 0 ? failure("open stage", path, fd) : fd;
+    Stamp s;
+    return cache.file[id].bytes && !stream_ptf(alias[id],NULL,0,&s) &&
+           s.bytes==cache.file[id].bytes && s.hash==cache.file[id].hash;
 }
 
-/* All callers supply same-directory flash1 paths. Some drivers receive
- * the destination verbatim, so also try its volume-relative form. */
-static int move_theme(const char *from, const char *to)
-{
-    int r = sceIoRename(from, to);
-    if (r == UNSUPPORTED && file_status(from) == 1 && file_status(to) == 0) {
-        log_line("compat: rename %s -> %s (%08X), retry rooted", from, to, (u32)r);
-        r = sceIoRename(from, to + sizeof("flash1:") - 1);
-    }
-    if (r < 0) log_line("install: rename %s -> %s (%08X)", from, to, (u32)r);
-    return r;
-}
-
-/* Bounded-memory copy and readback. With dst == NULL, just check the
- * source. A valid marker binds the previous theme to its size and checksum. */
-typedef struct { u32 size, hash; } Stamp;
-static int transfer(const char *src, const char *dst, Stamp *result)
+static int stage_choice(void)
 {
     SceIoStat st;
-    int r = sceIoGetstat(src, &st);
-    if (r < 0 || st.st_size < 0 || st.st_size > 0x7FFFFFFF)
-        return failure("stat", src, r < 0 ? r : -1);
-    int in = sceIoOpen(src, PSP_O_RDONLY, 0777);
-    if (in < 0) return failure("open", src, in);
-    int out = -1;
-    if (dst) {
-        out = sceIoOpen(dst, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-        if (out < 0) r = failure("open output", dst, out);
+    slot = cache.active == 1 ? 1u : 0u;
+    int exists = status(alias[slot],&st);
+    if (!cache.active && exists && !cache.file[slot].bytes) {
+        slot ^= 1;
+        exists = status(alias[slot],&st);
     }
-    Stamp stamp = {0, 2166136261u};
-    while (r >= 0) {
-        int n = sceIoRead(in, g_io_buffer, IO_BUFFER_SIZE);
-        if (!n && stamp.size == st.st_size) break;
-        if (n <= 0 || stamp.size + (u32)n > st.st_size) {
-            r = failure("read", src, n < 0 ? n : -1);
-            break;
-        }
-        stamp.size += (u32)n;
-        for (int j = 0; j < n; ++j) stamp.hash = (stamp.hash ^ g_io_buffer[j]) * 16777619u;
-        if (dst && (r = write_all(out, g_io_buffer, n)) < 0)
-            failure("write", dst, r);
-    }
-    int close_in = sceIoClose(in);
-    int close_out = out < 0 ? 0 : sceIoClose(out);
-    if (close_in < 0) return failure("close", src, close_in);
-    if (close_out < 0) return failure("close", dst, close_out);
-    if (r < 0) return r;
-    *result = stamp;
+    /* A foreign file or a changed cache slot must never be truncated. */
+    if (exists < 0 || (exists && !checked(slot))) return -1;
+    Stamp s;
+    int r=stream_ptf(selected,alias[slot],exists,&s);
+    if (r) return r;
+    cache.file[slot]=s;
+    if (!checked(slot)) return -1;
     return 0;
 }
 
-static int verify_file(const char *path, const Stamp *expected)
+static int prepare_choice(void)
 {
-    Stamp actual;
-    int r = transfer(path, NULL, &actual);
-    if (r < 0) return r;
-    if (actual.size != expected->size || actual.hash != expected->hash)
-        return failure("verify", path, -1);
-    return 0;
-}
-
-static int copy_checked(const char *src, const char *dst, Stamp *stamp)
-{
-    int r = transfer(src, dst, stamp);
-    return r < 0 ? r : verify_file(dst, stamp);
-}
-
-static int read_marker(Target *t, Stamp *stamp)
-{
-    SceIoStat st;
-    if (sceIoGetstat(t->marker, &st) < 0 || st.st_size != (SceOff)sizeof(*stamp)) return -1;
-    int fd = sceIoOpen(t->marker, PSP_O_RDONLY, 0777);
-    if (fd < 0) return -1;
-    int n = sceIoRead(fd, stamp, sizeof(*stamp));
-    return sceIoClose(fd) >= 0 && n == (int)sizeof(*stamp) ? 0 : -1;
-}
-
-static int restore_copy(Target *t)
-{
-    Stamp saved, restored;
-    if (read_marker(t, &saved) < 0 ||
-        verify_file(t->backup, &saved) < 0 ||
-        copy_checked(t->backup, t->live, &restored) < 0 ||
-        restored.size != saved.size || restored.hash != saved.hash) return -1;
-    return sceIoRemove(t->marker);
-}
-
-static int prepare_target(Target *t)
-{
-    t->available = directory_exists(t->dir);
-    if (!t->available) return 0;
-    int pending = file_status(t->marker);
-    if (pending < 0 || (pending && restore_copy(t) < 0)) return -1;
-    if (pending) log_line("compat: restored %s", t->live);
-    t->existed = file_status(t->live);
-    int backup = file_status(t->backup);
-    if (t->existed < 0 || backup < 0) return -1;
-    if (backup) {
-        if (t->existed) {
-            if (sceIoRemove(t->backup) < 0) return -1;
-        } else {
-            if (move_theme(t->backup, t->live) < 0) return -1;
-            t->existed = 1;
-        }
+    if (!changing) {
+        if (!cache.active) return -1;
+        slot=cache.active-1;
+        return checked(slot) ? 0 : -1;
     }
-    int tmp = file_status(t->tmp);
-    if (tmp < 0 || (tmp && sceIoRemove(t->tmp) < 0)) return -1;
-    return 0;
-}
-
-/* Called with K1 cleared. Stream once into one or both staging files. */
-static int stage_theme(const char *src, Target *targets)
-{
-    SceIoStat st;
-    memset(&st, 0, sizeof(st));
-    if (sceIoGetstat(src, &st) < 0 || st.st_size < 8) return -1;
-    SceUID in = sceIoOpen(src, PSP_O_RDONLY, 0777);
-    if (in < 0) return failure("open PTF", src, in);
-    SceUID out[2] = {-1, -1};
-    SceOff total = 0;
-    int r = 0;
-    while (r == 0) {
-        int n = sceIoRead(in, g_io_buffer, sizeof(g_io_buffer));
-        if (n <= 0) {
-            r = n < 0 ? n : total == st.st_size ? 0 : -1;
-            if (r) failure("read PTF", src, r);
-            break;
-        }
-        if (total + n > st.st_size) { r = -1; break; }
-        if (!total) {
-            if (n < 4) { r = -1; break; }
-            if (!valid_prefix(g_io_buffer)) { r = BAD_HEADER; break; }
-            for (int i = 0; i < 2; ++i) {
-                if (!targets[i].selected) continue;
-                out[i] = open_stage(targets[i].tmp);
-                if (out[i] < 0) { r = out[i]; break; }
-                targets[i].staged = 1;
-            }
-        }
-        for (int i = 0; i < 2 && !r; ++i)
-            if (out[i] >= 0 && (r = write_all(out[i], g_io_buffer, n)) < 0)
-                failure("write stage", targets[i].tmp, r);
-        total += n;
-    }
-    int end = sceIoClose(in);
-    if (end < 0) r = failure("close PTF", src, end);
-    for (int i = 0; i < 2; ++i)
-        if (out[i] >= 0 && (end = sceIoClose(out[i])) < 0)
-            r = failure("close stage", targets[i].tmp, end);
-    return r;
-}
-
-/* ENOTSUP only. Do not retry permissions, space or generic I/O failures.
- * A backup from an already successful live -> backup move is also usable. */
-static int copy_fallback(Target *t, const char *src)
-{
-    Stamp saved, installed, expected;
-    log_line("compat: checked copy %s", t->live);
-    if (file_status(t->tmp) != 1 || file_status(t->marker) != 0 ||
-        file_status(t->live) != (t->existed && !t->moved) ||
-        file_status(t->backup) != t->moved) return -1;
-    if (transfer(src, NULL, &expected) < 0 || expected.size < 8 ||
-        verify_file(t->tmp, &expected) < 0) return failure("check staged PTF", t->tmp, -1);
-    if (t->existed) {
-        int r = t->moved ? transfer(t->backup, NULL, &saved) :
-                           copy_checked(t->live, t->backup, &saved);
-        if (r < 0) return r;
-        int fd = sceIoOpen(t->marker, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-        if (fd < 0) return failure("open marker", t->marker, fd);
-        r = write_all(fd, &saved, sizeof(saved));
-        int end = sceIoClose(fd);
-        Stamp check;
-        if (r < 0 || end < 0 || read_marker(t, &check) < 0 ||
-            check.size != saved.size || check.hash != saved.hash) {
-            sceIoRemove(t->marker);
-            return failure("save marker", t->marker, r < 0 ? r : end < 0 ? end : -1);
-        }
-    }
-    t->copying = 1;
-    int r = copy_checked(t->tmp, t->live, &installed);
-    if (r < 0) return r;
-    return installed.size == expected.size && installed.hash == expected.hash ? 0 : -1;
-}
-
-static int install_theme(const char *src, Target *targets)
-{
-    int r = stage_theme(src, targets);
-    for (int i = 0; i < 2 && !r; ++i) {
-        Target *t = &targets[i];
-        if (!t->selected) continue;
-        if (t->existed) {
-            r = move_theme(t->live, t->backup);
-            if (r == UNSUPPORTED) {
-                r = copy_fallback(t, src);
+    History h;
+    if (read_history(&h)<0) { log_line("cannot read history"); return -1; }
+    ThemePick p;
+    /* Keep the same history cursor until a choice actually works. Bound
+     * extra directory passes and never probe the whole library's contents. */
+    unsigned start=sceKernelGetSystemTimeLow();
+    rejected_count=0;
+    while (rejected_count<MAX_CHOICES) {
+        if (rejected_count && sceKernelGetSystemTimeLow()-start>=1500000u) break;
+        if (pick_theme(&p,&h)<0) break;
+        memcpy(selected,p.choice,strlen(p.choice)+1);
+        selected_seed=p.seed;
+        log_line("selected %s from %d",selected,p.count);
+        u32 id=path_hash(selected,0);
+        if (cache.blocked && cache.blocked==id) {
+            Stamp s;
+            if (stream_ptf(selected,NULL,0,&s) || s.hash==cache.blocked_hash) {
+                log_line("skipping unconfirmed theme %s",selected);
+                rejected[rejected_count++]=id;
                 continue;
             }
-            if (r < 0) break;
-            t->moved = 1;
         }
-        r = move_theme(t->tmp, t->live);
-        if (r == UNSUPPORTED) {
-            r = copy_fallback(t, src);
-            continue;
-        }
-        if (r < 0) break;
-        t->staged = 0;
-        t->installed = 1;
-        r = 0;
-    }
-
-    for (int i = 0; i < 2; ++i) {
-        Target *t = &targets[i];
-        if (t->copying) {
-            if (r) {
-                int back = t->existed ? restore_copy(t) : sceIoRemove(t->live);
-                if (back < 0) log_line("compat: rollback incomplete %s", t->live);
-                else if (t->existed) sceIoRemove(t->backup);
-            } else if (t->existed) {
-                if (sceIoRemove(t->marker) < 0) {
-                    log_line("compat: commit pending %s", t->marker);
-                    r = -1;
-                } else if (sceIoRemove(t->backup) < 0)
-                    log_line("backup retained: %s", t->backup);
-            }
-            t->moved = 0;
-        }
-        if (r && t->installed && move_theme(t->live, t->tmp) >= 0) {
-            t->installed = 0;
-            t->staged = 1;
-        }
-        if (t->moved) {
-            if (!r) {
-                if (sceIoRemove(t->backup) < 0) log_line("backup retained: %s", t->backup);
-            } else if (t->installed || move_theme(t->backup, t->live) < 0) {
-                log_line("rollback incomplete: %s", t->backup);
-            }
-        }
-        if (t->staged && sceIoRemove(t->tmp) < 0) log_line("temporary file retained: %s", t->tmp);
-    }
-    return r;
-}
-
-static int apply_random_theme(const char *reason)
-{
-    Target targets[2] = {TARGET("flash1:/vsh/theme"), TARGET("flash1:/vsn/theme")};
-    int old = pspSdkSetK1(0);
-    int a = prepare_target(&targets[0]);
-    int b = prepare_target(&targets[1]);
-    pspSdkSetK1(old);
-    if (a < 0 || b < 0 || (!targets[0].available && !targets[1].available)) {
-        log_line("target: unavailable or recovery failed");
-        return -1;
-    }
-    targets[0].selected = targets[0].existed;
-    targets[1].selected = targets[1].existed;
-    if (!targets[0].selected && !targets[1].selected)
-        targets[targets[0].available ? 0 : 1].selected = 1;
-
-    History h;
-    ThemePick p;
-    if (read_history(&h) < 0) return -1;
-    for (int retry = 0; retry < 2; ++retry) {
-        if (pick_theme(&p, &h, retry) < 0) {
-            log_line("scan failed or no eligible themes");
-            return -1;
-        }
-        log_line("%s: selected %s from %d", reason, p.choice, p.count);
-        old = pspSdkSetK1(0);
-        int r = install_theme(p.choice, targets);
-        pspSdkSetK1(old);
-        if (r == BAD_HEADER) {
-            log_line("bad PTF signature: %s", p.choice);
-            continue;
-        }
-        if (r < 0) {
-            log_line("apply failed: %08X", r);
-            return r;
-        }
-        if (save_history(p.choice, p.seed) < 0)
-            log_line("installed but failed to save shuffle progress");
-        return 0;
+        int r=stage_choice();
+        if (!r) cache.path_id[slot]=id;
+        if (r!=BAD_PTF) return r;
+        log_line("skipping invalid or unreadable theme %s",selected);
+        rejected[rejected_count++]=id;
     }
     return -1;
 }
 
+static unsigned installed_layouts(void)
+{
+    const char *names[]={INSTALLED, ALTERNATE};
+    const char *recovery[][3]={
+        {"flash1:/vsh/theme/ptr18.tmp","flash1:/vsh/theme/ptr18.bak","flash1:/vsh/theme/ptr18.cpy"},
+        {"flash1:/vsn/theme/ptr18.tmp","flash1:/vsn/theme/ptr18.bak","flash1:/vsn/theme/ptr18.cpy"}
+    };
+    unsigned layouts=0;
+    SceIoStat st;
+    for (int i=0;i<2;++i) {
+        if (status(names[i],&st)!=1 || st.st_size<8) continue;
+        for (int k=0;k<3;++k)
+            if (status(recovery[i][k],&st)!=0) return 0;
+        layouts|=1u<<i;
+    }
+    return layouts;
+}
+
+static int conflict_name(const char *s)
+{
+    return !strcmp(s,"PTFTest") || !strcmp(s,"cxmb") ||
+           !strcmp(s,"CXMB") || !strcmp(s,"Cxmb");
+}
+
+static int conflicts(void)
+{
+    return sceKernelFindModuleByName("PTFTest") || sceKernelFindModuleByName("cxmb") ||
+           sceKernelFindModuleByName("CXMB") || sceKernelFindModuleByName("Cxmb");
+}
+
+enum { WAITING, REDIRECTED, BAD_SEGMENT, BAD_STRINGS, CONFLICT, RESTORED, EXPIRED };
+static STMOD_HANDLER previous;
+static volatile unsigned listening, outcome, conflict;
+static unsigned matched, vsh_time, segment_bytes;
+static int registered;
+
+/* Run only at module start. Forward the complete handler chain exactly
+ * once. All file access is outside this callback, including diagnostics. */
+static int starting(SceModule *m)
+{
+    int rc=previous ? previous(m) : 0;
+    if (!listening || !m) return rc;
+    conflict |= conflict_name(m->modname);
+    if (strcmp(m->modname,"vsh_module")) return rc;
+    listening=0;
+    vsh_time=sceKernelGetSystemTimeLow()-began;
+    segment_bytes=m->segmentsize[0];
+    if (conflict || rc<0 || !previous) outcome=CONFLICT;
+    else if (vsh_time > 8000000u) outcome=EXPIRED;
+    else if (!valid_segment(m->text_addr,m->nsegment,m->segmentaddr[0],segment_bytes))
+        outcome=BAD_SEGMENT;
+    else {
+        char *p=(char *)(uintptr_t)m->text_addr;
+        int r=redirect_pair(p,alias[slot],available,&matched);
+        if (r) {
+            sceKernelDcacheWritebackRange(p+MENU_PATH,PATH_BYTES);
+            sceKernelDcacheWritebackRange(p+WALL_PATH,PATH_BYTES);
+        }
+        outcome=r==1 ? REDIRECTED : r<0 ? RESTORED : BAD_STRINGS;
+    }
+    return rc;
+}
+
+static int live_pair(void)
+{
+    SceModule *m=sceKernelFindModuleByName("vsh_module");
+    return m && valid_segment(m->text_addr,m->nsegment,m->segmentaddr[0],m->segmentsize[0]) &&
+           routed((const char *)(uintptr_t)m->text_addr,alias[slot]);
+}
+
+/* The XMB uses the same path for its whole lifetime. Only persistence
+ * runs later, once ARK/PRO reports a ready system and both paths match. */
+static int finish(SceSize size, void *arg)
+{
+    (void)size; (void)arg;
+    for (int i=0;i<60;i++) {
+        sceKernelDelayThread(200000);
+        if (outcome && (outcome!=REDIRECTED || sceKernelGetSystemStatus()==0x20000))
+            break;
+    }
+    listening=0;
+    if (outcome==REDIRECTED) sceKernelDelayThread(1500000);
+    int k1=pspSdkSetK1(0);
+    int timed_out=outcome==REDIRECTED && sceKernelGetSystemStatus()!=0x20000;
+    int ready=outcome==REDIRECTED && !timed_out &&
+              !conflict && !conflicts() && live_pair() && checked(slot);
+    log_line("route=%u segment=%08X matches=%08X time=%u us ready=%d",
+             outcome,segment_bytes,matched,vsh_time,ready);
+    /* If the menu never became ready after a redirect, leave the pending
+     * marker intact, just as on an interruption. Do not retry in live VSH. */
+    if (timed_out) log_line("XMB not ready, leaving startup unconfirmed");
+    else if (index_unchanged()) {
+        if (ready && changing) {
+            if (save_history(selected,selected_seed)==0) {
+                cache.active=slot+1;
+                log_line("saved %s",selected);
+            } else log_line("history write failed");
+        }
+        cache.pending=0;
+        if (save_index()<0) log_line("cache finalization failed");
+    } else log_line("cache index changed, skipping history");
+    pspSdkSetK1(k1);
+    sceKernelExitDeleteThread(0);
+    return 0;
+}
+
+static int launch(SceSize args, void *argp)
+{
+    if (sceKernelInitKeyConfig()!=PSP_INIT_KEYCONFIG_VSH || conflicts()) return 1;
+    derive_base_dir(args,argp);
+    set_volume(g_base_dir,ascii_tolower(g_base_dir[0])=='e');
+    if (select_data_dir()<0 || load_config()<0) return 1;
+    unsigned api=sceKernelInitApitype();
+    changing=api==PSP_INIT_APITYPE_VSH_EXITGAME ? g_change_on_game_return : g_change_on_boot;
+    if (!g_change_on_boot && !g_change_on_game_return) return 1;
+    log_line("PTFRandomizer 1.9-rc1 model=%d fw=%08X api=%08X change=%d",
+             sceKernelGetModel(),sceKernelDevkitVersion(),api,changing);
+    log_line("base=%s shuffle=%d avoid=%d ms=%d ef=%d",g_base_dir,g_shuffle,
+             g_avoid_repeat,g_scan_ms0,g_scan_ef0);
+    available=installed_layouts();
+    if (!available || cache_init()<0) {
+        log_line("skip: no installed PTF, recovery pending or cache unavailable");
+        return 1;
+    }
+    sceKernelUtilsMt19937Init(&g_rng,sceKernelGetSystemTimeLow());
+    if (prepare_choice()<0) {
+        log_line("skip: no usable choice or working copy");
+        return 1;
+    }
+    log_line("working file %s bytes=%u checksum=%08X",alias[slot],
+             cache.file[slot].bytes,cache.file[slot].hash);
+    int th=sceKernelCreateThread("PTFCommit",finish,0x28,0x1800,0,NULL);
+    cache.pending=slot+1;
+    if (th<0 || save_index()<0 || sceKernelStartThread(th,0,NULL)<0) {
+        if (th>=0) sceKernelDeleteThread(th);
+        cache.pending=0;
+        /* Don't strand a newly checked copy without an ownership record.
+         * Never discard an active slot or remove a file that has changed. */
+        if (save_index()<0 && changing && index_unchanged() &&
+            (!disk_record || (disk.active!=slot+1 &&
+             memcmp(&cache.file[slot],&disk.file[slot],sizeof(Stamp)))) &&
+            checked(slot)) sceIoRemove(alias[slot]);
+        log_line("skip: could not start or save pending state");
+        return 1;
+    }
+    began=sceKernelGetSystemTimeLow();
+    unsigned intr=sceKernelCpuSuspendIntr();
+    registered=1;
+    previous=sctrlHENSetStartModuleHandler(starting);
+    if (previous==starting) previous=NULL;
+    listening=previous!=NULL;
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
 int module_start(SceSize args, void *argp)
 {
-    /*
-     * 1.6 deliberately waited until XMB had settled and then overwrote the
-     * live custom_theme.dat. That turns out to be unsafe for PTFs: XMB loads
-     * some resources eagerly and others lazily, so a later overwrite can make
-     * one VSH session contain icons/background/sub-icons from different PTFs.
-     *
-     * Since 1.7 we perform the scan and copy synchronously
-     * here. The plugin loader does not continue starting XMB until the PTF is
-     * complete, so every resource in the session sees one coherent file.
-     *
-     * CXMB must remain disabled; its custom_theme.dat write hook conflicts
-     * with this plugin's normal PTF installation path.
-     */
-    derive_base_dir(args, argp);
-    int saved_k1 = pspSdkSetK1(0);
-    int selected = select_data_dir();
-    pspSdkSetK1(saved_k1);
-    if (selected < 0) return 0;
-
-    sceKernelUtilsMt19937Init(&g_rng, sceKernelGetSystemTimeLow());
-
-    load_config();
-
-    int old_k1 = pspSdkSetK1(0);
-    int apitype = sceKernelInitApitype();
-    pspSdkSetK1(old_k1);
-
-    int is_game_return = (apitype == PSP_INIT_APITYPE_VSH_EXITGAME);
-    int should_change = is_game_return
-        ? g_change_on_game_return
-        : g_change_on_boot;
-
-    log_line("PTFRandomizer 1.8-rc2 starting, shuffle=%d", g_shuffle);
-    log_line("base: %s", g_base_dir);
-    log_line("startup: apitype=%08X game_return=%d change=%d",
-             apitype, is_game_return, should_change);
-    log_line("config: boot=%d game_return=%d repeat=%d ms0=%d ef0=%d",
-             g_change_on_boot, g_change_on_game_return,
-             g_avoid_repeat, g_scan_ms0, g_scan_ef0);
-    log_line("scan: direct files only; subfolders ignored");
-
-    if (should_change) {
-        int r = apply_random_theme(
-            is_game_return ? "game return" : "VSH startup");
-        if (r >= 0)
-            log_line("startup: theme installed before XMB continues");
-    } else {
-        log_line("startup: keeping current theme");
-    }
-
-    return 0;
+    if (registered) return 0;
+    int k1=pspSdkSetK1(0);
+    int ret=launch(args,argp);
+    pspSdkSetK1(k1);
+    return ret;
 }
 
 int module_stop(SceSize args, void *argp)
 {
-    (void)args;
-    (void)argp;
-    return 0;
+    (void)args; (void)argp;
+    /* Newer handlers may still reference us. Only reboot can retire this chain. */
+    return registered ? 1 : 0;
 }

@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 set "IMAGE=pspdev/pspdev:latest"
 
-echo === PTFRandomizer 1.8 PSP build ===
+echo === PTFRandomizer 1.9 PSP build ===
 echo Docker image: %IMAGE%
 echo Project: %CD%
 echo.
@@ -30,7 +30,7 @@ docker run --rm -v "%CD%:/build" -w /build %IMAGE% make clean dist
 if errorlevel 1 (
     echo.
     echo BUILD FAILED.
-    echo Copy the compiler/linker output and send it back to ChatGPT.
+    echo Check the compiler and linker messages above.
     pause
     exit /b 1
 )
