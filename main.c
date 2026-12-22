@@ -6,7 +6,7 @@
  * Scanning is deliberately non-recursive: subfolders are always ignored.
  * Designed for PSP 1000/3000 on ARK and PSP Go on PRO/Infinity.
  *
- * MIT License. See LICENSE.
+ * GPL-3.0-or-later. See LICENSE.
  */
 
 #ifdef PTF_HOST_TEST

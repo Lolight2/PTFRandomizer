@@ -96,4 +96,4 @@ Thanks to u/Gabriel55ita on Reddit for suggesting that themes load from the Memo
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+GNU GPLv3 or later (GPL-3.0-or-later). See [LICENSE](LICENSE). Earlier releases retain their original license.

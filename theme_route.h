@@ -1,4 +1,4 @@
-/* MIT License. Guarded, session-only PSP XMB data paths.
+/* GPL-3.0-or-later. Guarded, session-only PSP XMB data paths.
  * The two read sites were isolated in 6.60 and 6.61 by giving each of
  * four strings a distinct test path. Never search code or patch instructions. */
 #ifndef PTF_ROUTE_H

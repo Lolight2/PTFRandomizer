@@ -39,7 +39,11 @@ PTFRandomizer is designed for standard `.ptf` themes on PSPs running 6.60 or 6.6
 
 <p align="center"><img src="assets/license.png" width="800" alt="License"></p>
 
-[MIT License](LICENSE)
+[GNU GPLv3 or later](LICENSE) (GPL-3.0-or-later). You can use, modify and share the software, including commercially. Distributed modified versions must also provide their source under the GPL.
+
+Earlier releases retain the license they shipped with.
+
+Copyright (c) 2026 PTFRandomizer contributors.
 
 <details>
 <summary align="center"><img src="assets/technical-details.png" width="800" alt="Technical Details"></summary>
